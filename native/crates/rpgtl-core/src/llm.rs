@@ -415,7 +415,10 @@ impl LlmClient {
             .and_then(parse_retry_after);
 
         if !(200..300).contains(&status) {
-            let err_json: Value = res.json().await.unwrap_or(Value::Null);
+            let err_json: Value = tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmErrDetail::aborted()),
+                r = res.json() => r.unwrap_or(Value::Null),
+            };
             let detail = err_json
                 .pointer("/error/message")
                 .and_then(Value::as_str)
@@ -480,16 +483,19 @@ impl LlmClient {
             });
         }
 
-        let j: Value = res.json().await.map_err(|_| LlmErrDetail {
-            message: ui_msg::BAD_RESP.to_string(),
-            status,
-            fatal: false,
-            aborted: false,
-            retry_after_ms: None,
-            split: false,
-            no_retry: false,
-            usage: None,
-        })?;
+        let j: Value = tokio::select! {
+            _ = cancel.cancelled() => return Err(LlmErrDetail::aborted()),
+            r = res.json() => r.map_err(|_| LlmErrDetail {
+                message: ui_msg::BAD_RESP.to_string(),
+                status,
+                fatal: false,
+                aborted: false,
+                retry_after_ms: None,
+                split: false,
+                no_retry: false,
+                usage: None,
+            })?,
+        };
         let usage = TokenUsageMeta {
             prompt_tokens: j.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
             completion_tokens: j.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),

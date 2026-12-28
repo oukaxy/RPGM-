@@ -888,10 +888,14 @@ pub async fn run_translation(
                         }
                         let done_n = updates.len() as u64 - fail_n;
                         if !cache_items.is_empty() {
-                            let _ = st_db.cache_put_many(&cache_items);
+                            if let Err(dbe) = st_db.cache_put_many(&cache_items) {
+                                return Err(LlmErrDetail::fatal(dbe.to_string()));
+                            }
                         }
                         if !updates.is_empty() {
-                            let _ = st_db.update_entries_batch(&updates);
+                            if let Err(dbe) = st_db.update_entries_batch(&updates) {
+                                return Err(LlmErrDetail::fatal(dbe.to_string()));
+                            }
                         }
                         let mut g = gt.lock().unwrap();
                         g.active = g.active.saturating_sub(1);
@@ -924,10 +928,12 @@ pub async fn run_translation(
                                     }
                                 }
                             }
-                            let _ = st_db.cache_put_many(&cache_items);
-                            let _ = st_db.update_entries_batch(&updates);
-                            let mut g = gt.lock().unwrap();
-                            g.done_count += saved_n;
+                            if st_db.cache_put_many(&cache_items).is_ok()
+                                && st_db.update_entries_batch(&updates).is_ok()
+                            {
+                                let mut g = gt.lock().unwrap();
+                                g.done_count += saved_n;
+                            }
                         }
                         let mut g = gt.lock().unwrap();
                         g.active = g.active.saturating_sub(1);
@@ -945,6 +951,7 @@ pub async fn run_translation(
             if let Ok(Err(e)) = joined {
                 if !e.aborted && fatal_err.is_none() {
                     fatal_err = Some(e);
+                    cancel.cancel();
                 }
             }
             emit_progress(&gate, total_todo, t_start, progress_cb.as_deref(), false);
@@ -958,6 +965,7 @@ pub async fn run_translation(
         if let Ok(Err(e)) = joined {
             if !e.aborted && fatal_err.is_none() {
                 fatal_err = Some(e);
+                cancel.cancel();
             }
         }
     }
@@ -1015,7 +1023,7 @@ pub async fn run_translation(
             progress_cb.as_deref(),
             |u, t, prev| gloss_miss(&u.must, t).len() < gloss_miss(&u.must, prev).len(),
         )
-        .await;
+        .await?;
 
         if meta.tgt != "en" {
             for _ in 0..fix_rounds {
@@ -1071,7 +1079,7 @@ pub async fn run_translation(
                         lang_score(t, &u.masked.text, &tgt_cmp) < lang_score(prev, &u.masked.text, &tgt_cmp)
                     },
                 )
-                .await;
+                .await?;
             }
         }
     }
@@ -1110,11 +1118,12 @@ async fn run_fix_pass<F>(
     total_todo: u64,
     progress_cb: Option<&(dyn Fn(TranslationProgress) + Send + Sync)>,
     better: F,
-) where
+) -> Result<(), RpgtlError>
+where
     F: Fn(&WorkUnit, &str, &str) -> bool,
 {
     if items.is_empty() || cancel.is_cancelled() {
-        return;
+        return Ok(());
     }
     {
         let mut g = gate.lock().unwrap();
@@ -1128,7 +1137,7 @@ async fn run_fix_pass<F>(
         let keep = Arc::new(Mutex::new(HashMap::new()));
         let why = Arc::new(Mutex::new(HashMap::new()));
         let budget = Arc::new(Mutex::new(12i32));
-        if let Ok(out) = translate_batch(
+        match translate_batch(
             batch,
             client.clone(),
             gcfg.clone(),
@@ -1145,34 +1154,42 @@ async fn run_fix_pass<F>(
         )
         .await
         {
-            let mut updates = Vec::new();
-            let mut cache_items = Vec::new();
-            for (id, t) in out.ok {
-                let Some(u) = unit_by_id.get(&id) else {
-                    continue;
-                };
-                let prev = cur_text.lock().unwrap().get(&id).cloned();
-                let Some(prev) = prev else {
-                    continue;
-                };
-                if !better(u, &t, &prev) {
-                    continue;
+            Ok(out) => {
+                let mut updates = Vec::new();
+                let mut cache_items = Vec::new();
+                for (id, t) in out.ok {
+                    let Some(u) = unit_by_id.get(&id) else {
+                        continue;
+                    };
+                    let prev = cur_text.lock().unwrap().get(&id).cloned();
+                    let Some(prev) = prev else {
+                        continue;
+                    };
+                    if !better(u, &t, &prev) {
+                        continue;
+                    }
+                    cur_text.lock().unwrap().insert(id, t.clone());
+                    let (_, full_tr) = unmask_full(&t, &u.masked);
+                    cache_items.push((u.key.clone(), full_tr.clone()));
+                    for e in &u.entries {
+                        updates.push((e.id, full_tr.clone(), "done".to_string(), String::new(), false));
+                    }
                 }
-                cur_text.lock().unwrap().insert(id, t.clone());
-                let (_, full_tr) = unmask_full(&t, &u.masked);
-                cache_items.push((u.key.clone(), full_tr.clone()));
-                for e in &u.entries {
-                    updates.push((e.id, full_tr.clone(), "done".to_string(), String::new(), false));
+                if !cache_items.is_empty() {
+                    storage.cache_put_many(&cache_items)?;
+                }
+                if !updates.is_empty() {
+                    storage.update_entries_batch(&updates)?;
                 }
             }
-            if !cache_items.is_empty() {
-                let _ = storage.cache_put_many(&cache_items);
+            Err(e) if e.fatal => {
+                cancel.cancel();
+                return Err(e.into_rpgtl_error());
             }
-            if !updates.is_empty() {
-                let _ = storage.update_entries_batch(&updates);
-            }
+            Err(_) => {}
         }
     }
+    Ok(())
 }
 
 pub async fn retranslate_entry(
@@ -1187,10 +1204,8 @@ pub async fn retranslate_entry(
     let meta = storage.get_project(project_id)?;
     let pcfg = storage.load_project_config(project_id)?;
     let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-    let all = storage.entries_for_project(project_id)?;
-    let e = all
-        .into_iter()
-        .find(|x| x.id == entry_id)
+    let e = storage
+        .get_entry_by_id(project_id, entry_id)?
         .ok_or_else(|| RpgtlError::InvalidInput("Entri tidak ditemukan".to_string()))?;
 
     let gl = parse_glossary(&pcfg.glossary);
@@ -1276,15 +1291,10 @@ pub fn mark_retranslate(storage: &Storage, project_id: &str, ids: &[i64]) -> Res
     let pcfg = storage.load_project_config(project_id)?;
     let gl = parse_glossary(&pcfg.glossary);
     let cn = parse_notes(&pcfg.char_notes);
-    let id_set: HashSet<i64> = ids.iter().copied().collect();
-
-    let all = storage.entries_for_project(project_id)?;
+    let rows = storage.entries_by_ids(project_id, ids)?;
     let mut keys = HashSet::new();
-    let mut updates = Vec::new();
-    for e in all {
-        if !id_set.contains(&e.id) {
-            continue;
-        }
+    let mut updates = Vec::with_capacity(rows.len());
+    for e in rows {
         let terms = terms_for(&gl, &format!("{}\n{}", e.original, e.speaker));
         let notes = notes_for(&cn, &e.speaker);
         keys.insert(cache_key(&meta.src, &meta.tgt, &gcfg.model, &e.original, &terms, &notes));

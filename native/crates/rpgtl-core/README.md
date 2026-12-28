@@ -35,11 +35,12 @@ node native/scripts/gen_fixtures.mjs
 cargo test --manifest-path native/Cargo.toml
 
 # Generate binding Kotlin UniFFI (untuk Android/CI):
-cargo build --manifest-path native/Cargo.toml --lib --bin uniffi-bindgen --features bindgen
-native/target/debug/uniffi-bindgen generate \
-  --library native/target/debug/librpgtl_core.so \
+cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
+# Wajib dijalankan dari direktori native/ (uniffi-bindgen memanggil cargo metadata):
+(cd native && ./target/debug/uniffi-bindgen generate \
+  --library ./target/debug/librpgtl_core.so \
   --language kotlin \
-  --out-dir native/android/app/build/generated/uniffi/kotlin
+  --out-dir ./android/app/build/generated/uniffi/kotlin)
 ```
 
 > Catatan: binary `uniffi-bindgen` berada di balik feature Cargo `bindgen` (`--features bindgen`) agar build `.so` Android tidak menarik `uniffi/cli`.

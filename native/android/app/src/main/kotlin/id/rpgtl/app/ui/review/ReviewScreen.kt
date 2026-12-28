@@ -68,13 +68,16 @@ fun ReviewScreen(
     val context = LocalContext.current
     val app = context.applicationContext as RpgtlApp
     val activePid by app.activeProjectIdFlow.collectAsState()
+    val jobState by app.coordinator.state.collectAsState()
+    val isRunning = jobState is id.rpgtl.app.service.JobUiState.Running ||
+        jobState is id.rpgtl.app.service.JobUiState.Pausing
     val listState = rememberLazyListState()
 
     var showFilterSheet by remember { mutableStateOf(false) }
     var showBulkReplace by remember { mutableStateOf(false) }
     var cutRiskTooltip by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(activePid) {
+    LaunchedEffect(activePid, jobState is id.rpgtl.app.service.JobUiState.Finished, jobState is id.rpgtl.app.service.JobUiState.QuotaPaused) {
         vm.refreshProjectAndQuery(resetPage = false)
     }
 
@@ -282,7 +285,7 @@ fun ReviewScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = state.filter.search,
-                    onValueChange = { q -> vm.updateFilter { it.copy(search = q) } },
+                    onValueChange = vm::updateSearchText,
                     label = { Text("Cari teks / pembicara / file") },
                     singleLine = true,
                     isError = state.regexError != null,
@@ -345,6 +348,7 @@ fun ReviewScreen(
                                     TwoTapConfirmButton(
                                         label = "Terjemah ulang sekarang",
                                         confirmLabel = "Yakin mulai?",
+                                        enabled = !isRunning,
                                         onConfirm = {
                                             onRequestNotifPermission()
                                             vm.startRetranslateFiltered(context)

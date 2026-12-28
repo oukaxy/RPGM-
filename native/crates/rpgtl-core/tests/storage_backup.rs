@@ -281,3 +281,52 @@ fn backup_v1_roundtrip_isolation_collision_and_rejections() {
     assert!(matches!(restore_backup_v1(&st, &bad_zip, true), Err(RpgtlError::Backup(_))));
     assert!(st.get_project("pbad1").is_err());
 }
+
+#[test]
+fn bulk_replace_literal_dollar_and_game_zip_rejects_zip_slip() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("db.sqlite"), &dir.path().join("cache")).unwrap();
+    let mut sess = st.begin_import("ja", "");
+    sess.add_file_bytes(
+        "data/Map001.json",
+        r#"{"displayName":"金貨","events":[null]}"#.as_bytes(),
+    )
+    .unwrap();
+    let proj = sess.finish().unwrap();
+    let eid = st.entries_for_project(&proj.id).unwrap()[0].id;
+    st.update_entry_manual(&proj.id, eid, r"\C[2]gold coin", true).unwrap();
+
+    let br = st
+        .bulk_replace_respecting_escapes(
+            &EntryFilter {
+                project_id: proj.id.clone(),
+                ..Default::default()
+            },
+            "gold",
+            "$100",
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(br.updated, 1);
+    assert_eq!(
+        st.get_entry_detail(&proj.id, eid).unwrap().translation,
+        r"\C[2]$100 coin"
+    );
+
+    // Game zip with ../ zip-slip entry must return typed RpgtlError::Zip
+    let slip_zip = dir.path().join("slip.zip");
+    {
+        let f = std::fs::File::create(&slip_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("../evil.json", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"{}").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut sess2 = st.begin_import("ja", "");
+    let res = sess2.add_zip_file(std::fs::File::open(&slip_zip).unwrap());
+    assert!(matches!(res, Err(RpgtlError::Zip(_))));
+}

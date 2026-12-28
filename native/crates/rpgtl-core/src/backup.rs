@@ -176,12 +176,7 @@ pub fn preview_restore_v1(storage: &Storage, zip_path: &Path) -> Result<RestoreP
 
     let existing = storage.get_project(&id).ok();
     let (existing_total, existing_done) = if existing.is_some() {
-        let rows = storage.entries_for_project(&id)?;
-        let done = rows
-            .iter()
-            .filter(|e| e.status == "done" || e.status == "edited")
-            .count() as u64;
-        (rows.len() as u64, done)
+        storage.count_project_entries(&id)?
     } else {
         (0, 0)
     };
@@ -227,7 +222,7 @@ pub fn restore_backup_v1(
 
     let mut orig = Vec::with_capacity(m.orig.len());
     for o in &m.orig {
-        if bad_path(&o.path) {
+        if bad_path(&o.path) || bad_path(&o.file) {
             return Err(RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()));
         }
         let bytes = zr

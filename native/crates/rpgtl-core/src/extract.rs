@@ -64,11 +64,11 @@ pub fn normalize_data_path(p: &str) -> Option<String> {
     {
         return Some(format!("Data/{}", parts[parts.len() - 1]));
     }
-    let idx = parts.iter().rposition(|&x| x == "data")?;
+    let idx = parts.iter().rposition(|&x| x.eq_ignore_ascii_case("data"))?;
     if idx != parts.len() - 2 || !parts[idx + 1].to_lowercase().ends_with(".json") {
         return None;
     }
-    let www = if idx > 0 && parts[idx - 1] == "www" {
+    let www = if idx > 0 && parts[idx - 1].eq_ignore_ascii_case("www") {
         "www/"
     } else {
         ""
@@ -150,7 +150,7 @@ pub fn read_multi(list: &[Value], i: usize) -> Option<MultiScript> {
     }
     let q = rest.as_bytes()[q_pos] as char;
     let end_re = if q == '"' {
-        Regex::new(r#"(?s)^((?:[^"\\]|\\[\s\S])*)"#).unwrap()
+        Regex::new(r#"(?s)^((?:[^"\\]|\\[\s\S])*)\x22"#).unwrap()
     } else {
         Regex::new(r"(?s)^((?:[^'\\]|\\[\s\S])*)'").unwrap()
     };

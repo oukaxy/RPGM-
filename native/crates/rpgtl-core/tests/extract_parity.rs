@@ -104,3 +104,21 @@ fn scan_gaps_and_scan_scripts_match_app_js() {
     assert_eq!(diag.found[0].name, "Main");
     assert_eq!(diag.found[0].count, 1);
 }
+
+#[test]
+fn double_quoted_read_multi_and_case_insensitive_data_path() {
+    use rpgtl_core::extract::read_multi;
+
+    let cmds = vec![
+        serde_json::json!({"code": 355, "indent": 0, "parameters": ["$msg = \"こんにちは"]}),
+        serde_json::json!({"code": 655, "indent": 0, "parameters": ["世界\""]}),
+    ];
+    let hit = read_multi(&cmds, 0).expect("double-quoted multi-line script string must parse");
+    assert_eq!(hit.n, 2);
+    assert_eq!(hit.segs, vec!["こんにちは".to_string(), "世界".to_string()]);
+
+    assert_eq!(
+        normalize_data_path("Data/Map001.json").as_deref(),
+        Some("data/Map001.json")
+    );
+}

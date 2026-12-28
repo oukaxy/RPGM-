@@ -117,26 +117,28 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
 
     fun savePatchToUri(dstUri: Uri) {
         val file = _state.value.patchFile ?: return
+        _state.update { it.copy(busy = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.safHelper.copyTempFileToUri(file, dstUri)
             }.onSuccess {
-                _state.update { it.copy(patchFile = null, message = "Patch ZIP tersimpan ke perangkat.") }
+                _state.update { it.copy(busy = false, patchFile = null, message = "Patch ZIP tersimpan ke perangkat.") }
             }.onFailure { t ->
-                _state.update { it.copy(error = t.userMessage()) }
+                _state.update { it.copy(busy = false, patchFile = null, error = t.userMessage()) }
             }
         }
     }
 
     fun saveRgssToUri(dstUri: Uri) {
         val file = _state.value.rgssFile ?: return
+        _state.update { it.copy(busy = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.safHelper.copyTempFileToUri(file, dstUri)
             }.onSuccess {
-                _state.update { it.copy(rgssFile = null, message = "Game.rgss3a tersimpan ke perangkat.") }
+                _state.update { it.copy(busy = false, rgssFile = null, message = "Game.rgss3a tersimpan ke perangkat.") }
             }.onFailure { t ->
-                _state.update { it.copy(error = t.userMessage()) }
+                _state.update { it.copy(busy = false, rgssFile = null, error = t.userMessage()) }
             }
         }
     }

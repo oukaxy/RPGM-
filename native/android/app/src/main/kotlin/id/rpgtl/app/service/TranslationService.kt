@@ -43,7 +43,10 @@ class TranslationService : Service() {
             }
             ACTION_START -> {
                 val req = app.coordinator.consumePendingRequest() ?: run {
-                    stopSelf(startId)
+                    if (!app.coordinator.isRunning()) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (app.coordinator.isRunning()) {
                     return START_NOT_STICKY
                 }
                 val initial = buildProgressNotification(0L, 0L, "Menyiapkan...", null)
@@ -58,7 +61,7 @@ class TranslationService : Service() {
                 }
                 val sink = createNotificationSink()
                 val started = app.coordinator.start(req, sink)
-                if (!started) {
+                if (!started && !app.coordinator.isRunning()) {
                     stopSelf(startId)
                 }
             }
@@ -68,9 +71,18 @@ class TranslationService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 dataSync quota reached: pause gracefully, wait briefly for SQLite flush, and exit cleanly.
-        runBlocking {
+        val flushed = runBlocking {
             withTimeoutOrNull(TIMEOUT_FLUSH_MS) {
                 app.coordinator.handleAndroid15Timeout()
+                true
+            }
+        }
+        if (flushed == null) {
+            runCatching {
+                postAlertNotification(
+                    "Terjemahan dijeda (kuota Android)",
+                    "Batas waktu latar belakang Android 15 tercapai. Buka aplikasi untuk melanjutkan progres tersimpan.",
+                )
             }
         }
         releaseWakeLock()
@@ -105,32 +117,59 @@ class TranslationService : Service() {
         }
     }
 
-    private fun createNotificationSink(): NotificationSink = SafeNotificationSink(
-        update = { done, total, phase, etaSec ->
-            notifManager.notify(
-                NOTIF_ID_PROGRESS,
-                buildProgressNotification(done, total, phase, etaSec),
-            )
-        },
-        finished = { summary ->
-            val title = if (summary.stopped) "Terjemahan dijeda" else "Terjemahan selesai"
-            val text = "Selesai: ${summary.done} · Error: ${summary.error}"
-            postAlertNotification(title, text)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        },
-        quotaPaused = { summary ->
-            val text = "Batas waktu latar belakang Android 15 tercapai. Progres tersimpan (${summary.done} selesai). Buka aplikasi untuk melanjutkan."
-            postAlertNotification("Terjemahan dijeda (kuota Android)", text)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        },
-        error = { message, _ ->
-            postAlertNotification("Terjemahan berhenti", message)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        },
-    )
+    private fun createNotificationSink(): NotificationSink = object : NotificationSink {
+        private val inner = SafeNotificationSink(
+            update = { done, total, phase, etaSec ->
+                notifManager.notify(
+                    NOTIF_ID_PROGRESS,
+                    buildProgressNotification(done, total, phase, etaSec),
+                )
+            },
+            finished = { summary ->
+                val title = if (summary.stopped) "Terjemahan dijeda" else "Terjemahan selesai"
+                val text = "Selesai: ${summary.done} · Error: ${summary.error}"
+                postAlertNotification(title, text)
+            },
+            quotaPaused = { summary ->
+                val text = "Batas waktu latar belakang Android 15 tercapai. Progres tersimpan (${summary.done} selesai). Buka aplikasi untuk melanjutkan."
+                postAlertNotification("Terjemahan dijeda (kuota Android)", text)
+            },
+            error = { message, _ ->
+                postAlertNotification("Terjemahan berhenti", message)
+            },
+        )
+
+        override fun updateProgress(done: Long, total: Long, phase: String, etaSec: Long?) {
+            inner.updateProgress(done, total, phase, etaSec)
+        }
+
+        override fun postFinished(summary: uniffi.rpgtl_core.FfiTranslationSummary) {
+            try {
+                inner.postFinished(summary)
+            } finally {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+
+        override fun postQuotaPaused(summary: uniffi.rpgtl_core.FfiTranslationSummary) {
+            try {
+                inner.postQuotaPaused(summary)
+            } finally {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+
+        override fun postError(message: String, fatal: Boolean) {
+            try {
+                inner.postError(message, fatal)
+            } finally {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
 
     private fun buildProgressNotification(
         done: Long,

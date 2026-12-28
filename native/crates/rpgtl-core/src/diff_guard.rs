@@ -448,10 +448,12 @@ impl<'a> Guard<'a> {
                 if let Some(am) = self.allow_m.get(&pk).cloned() {
                     let mask = |x: &str| -> Option<String> {
                         if am.k == 0 {
-                            if am.end_re.is_match(&x[am.at + 1..]) {
+                            let head = x.get(..am.at + 1)?;
+                            let tail = x.get(am.at + 1..)?;
+                            if am.end_re.is_match(tail) {
                                 None
                             } else {
-                                Some(x[..am.at + 1].to_string())
+                                Some(head.to_string())
                             }
                         } else if am.k == am.n - 1 {
                             am.end_re

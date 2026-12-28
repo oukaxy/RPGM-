@@ -183,4 +183,40 @@ class TranslationCoordinatorTest {
         sink.postQuotaPaused(sum)
         sink.postError("err", true)
     }
+
+    @Test
+    fun securityExceptionStillReleasesWakeLockAndCallsOnJobEnded() {
+        val exec = Executors.newSingleThreadExecutor()
+        val dispatcher = exec.asCoroutineDispatcher()
+        try {
+            val released = AtomicBoolean(false)
+            val ended = CountDownLatch(1)
+            val launcher = object : JobLauncher {
+                override fun launch(req: TranslationRequest, listener: ProgressListener): ActiveTranslationHandle =
+                    object : ActiveTranslationHandle {
+                        override fun pause() {}
+                        override fun awaitFinish(): FfiTranslationSummary =
+                            FfiTranslationSummary(1uL, 0uL, 0uL, 2uL, 1uL, stopped = false)
+                    }
+            }
+            val coordinator = TranslationCoordinator(
+                launcher = launcher,
+                ioDispatcher = dispatcher,
+                onReleaseWakeLock = { released.set(true) },
+                onJobEnded = { ended.countDown() },
+            )
+            val throwingSink = SafeNotificationSink(
+                update = { _, _, _, _ -> throw SecurityException("denied") },
+                finished = { throw SecurityException("denied") },
+                quotaPaused = { throw SecurityException("denied") },
+                error = { _, _ -> throw SecurityException("denied") },
+            )
+            assertTrue(coordinator.start(TranslationRequest("p1", "sk-test"), throwingSink))
+            assertTrue(ended.await(2, TimeUnit.SECONDS))
+            assertTrue(released.get())
+            assertTrue(coordinator.state.value is JobUiState.Finished)
+        } finally {
+            exec.shutdownNow()
+        }
+    }
 }

@@ -26,7 +26,7 @@ use crate::text::{
     TextMeasurer,
 };
 use crate::vocab::{english_left, foreign_words, garbled, left_untranslated, stray, LangSkipStats};
-use crate::zip_io::ZipStreamReader;
+use crate::zip_io::{sanitize_zip_path, ZipStreamReader};
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -523,6 +523,47 @@ impl Storage {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_project_entries(&self, project_id: &str) -> Result<(u64, u64), RpgtlError> {
+        let conn = self.conn.lock().unwrap();
+        let (total, done): (i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), SUM(CASE WHEN status IN ('done','edited') THEN 1 ELSE 0 END)
+             FROM entries WHERE project_id=?1",
+            params![project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((total as u64, done.unwrap_or(0) as u64))
+    }
+
+    pub fn get_entry_by_id(&self, project_id: &str, entry_id: i64) -> Result<Option<EntryRecord>, RpgtlError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE project_id=?1 AND id=?2",
+                params![project_id, entry_id],
+                row_to_entry,
+            )
+            .optional()?)
+    }
+
+    pub fn entries_by_ids(&self, project_id: &str, ids: &[i64]) -> Result<Vec<EntryRecord>, RpgtlError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+             FROM entries WHERE project_id=?1 AND id=?2",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(e) = stmt.query_row(params![project_id, id], row_to_entry).optional()? {
+                out.push(e);
+            }
         }
         Ok(out)
     }
@@ -1087,7 +1128,7 @@ impl Storage {
             let mut changed = false;
             while let Ok(Some(m)) = mask_re.find_from_pos(&tr, last) {
                 let seg = &tr[last..m.start()];
-                let rseg = re.replace_all(seg, replace);
+                let rseg = re.replace_all(seg, regex::NoExpand(replace));
                 if rseg != seg {
                     changed = true;
                 }
@@ -1103,7 +1144,7 @@ impl Storage {
                 }
             }
             let tail = &tr[last..];
-            let rtail = re.replace_all(tail, replace);
+            let rtail = re.replace_all(tail, regex::NoExpand(replace));
             if rtail != tail {
                 changed = true;
             }
@@ -1534,9 +1575,11 @@ impl ImportSession {
     }
 
     pub fn add_zip_file(&mut self, file: File) -> Result<(), RpgtlError> {
+        const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
         let mut zr = ZipStreamReader::open(file)?;
         let names: Vec<String> = zr.entries().iter().map(|e| e.name.clone()).collect();
         for name in names {
+            sanitize_zip_path(&name)?;
             let low = name.to_lowercase();
             if low.ends_with(".rgss3a") {
                 let tmp = self
@@ -1558,13 +1601,10 @@ impl ImportSession {
                 || low.ends_with("js/rmmz_core.js")
                 || low.ends_with("js/rpg_core.js")
             {
-                let mut data = zr.read_entry_bytes(&name)?;
-                // Guard against absurdly huge non-data json files
-                if data.len() > 64 * 1024 * 1024 {
-                    data.clear();
+                let Some(data) = zr.read_entry_bytes_limited(&name, MAX_JSON_BYTES)? else {
                     self.broken.push(name);
                     continue;
-                }
+                };
                 self.add_file_bytes(&name, &data)?;
             }
         }

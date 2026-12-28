@@ -71,6 +71,24 @@ impl<R: Read + Seek> ZipStreamReader<R> {
         Ok(out)
     }
 
+    pub fn read_entry_bytes_limited(&mut self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, RpgtlError> {
+        let f = self
+            .archive
+            .by_name(name)
+            .map_err(|e| RpgtlError::Zip(format!("{name}: {e}")))?;
+        if f.size() > max_bytes as u64 {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(f.size().min(16 * 1024 * 1024) as usize);
+        f.take(max_bytes as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| RpgtlError::Zip(format!("{name}: {e}")))?;
+        if out.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
     pub fn extract_entry_to_file(&mut self, name: &str, dest: &Path) -> Result<u64, RpgtlError> {
         let mut f = self
             .archive

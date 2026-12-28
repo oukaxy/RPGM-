@@ -237,6 +237,10 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
                     tmp.outputStream().use { dst -> src.copyTo(dst) }
                 }
                 val preview = app.engine.previewRestore(tmp.absolutePath)
+                if (app.coordinator.isRunning(preview.projectId)) {
+                    runCatching { tmp.delete() }
+                    throw IllegalStateException("Jeda terjemahan proyek ${preview.projectId} dulu sebelum memulihkan cadangan.")
+                }
                 if (!preview.alreadyExists) {
                     val res = app.engine.restoreBackup(tmp.absolutePath, overwrite = false)
                     runCatching { tmp.delete() }
@@ -268,6 +272,11 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
 
     fun confirmOverwriteRestore() {
         val file = _state.value.pendingRestoreFile ?: return
+        val previewId = _state.value.restorePreview?.projectId
+        if (previewId != null && app.coordinator.isRunning(previewId)) {
+            _state.update { it.copy(error = "Jeda terjemahan proyek $previewId dulu sebelum menimpa.") }
+            return
+        }
         _state.update { it.copy(busy = true, restorePreview = null, pendingRestoreFile = null, progressMsg = "Memulihkan cadangan...") }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {

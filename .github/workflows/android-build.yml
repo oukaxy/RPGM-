@@ -55,13 +55,13 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           if [ "${{ inputs.build_armeabi_v7a }}" = "true" ]; then
-            cargo ndk -t arm64-v8a -t armeabi-v7a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml --release
+            cargo ndk -t arm64-v8a -t armeabi-v7a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml -p rpgtl-core --release
           else
-            cargo ndk -t arm64-v8a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml --release
+            cargo ndk -t arm64-v8a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml -p rpgtl-core --release
           fi
 
       - name: Build host cdylib and uniffi-bindgen
-        run: cargo build --manifest-path native/Cargo.toml --lib --bin uniffi-bindgen --features bindgen
+        run: cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
 
       - name: Generate Kotlin UniFFI bindings
         working-directory: native

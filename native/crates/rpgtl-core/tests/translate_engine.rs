@@ -289,3 +289,64 @@ async fn gloss_fix_and_lang_fix_improve_results() {
     assert_eq!(e.translation, "Dia pergi berjalan dengan Ramuan");
     srv.abort();
 }
+
+#[tokio::test]
+async fn mid_batch_cancel_flushes_completed_batch_and_keeps_rest_pending() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let ct = CancellationToken::new();
+    let s2 = seen.clone();
+    let ct2 = ct.clone();
+    let (base_url, srv) = spawn_mock_server(move |_head, body| {
+        let idx = s2.fetch_add(1, Ordering::SeqCst);
+        let req: Value = serde_json::from_str(&body).unwrap();
+        let user: Value = serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if idx == 1 {
+            // Trigger cancel while second batch is in-flight
+            ct2.cancel();
+        }
+        let mut map = serde_json::Map::new();
+        for it in user["items"].as_array().unwrap() {
+            map.insert(it["id"].as_i64().unwrap().to_string(), json!("Halo"));
+        }
+        (
+            200,
+            vec![],
+            json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": Value::Object(map).to_string() } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("db.sqlite"), &dir.path().join("cache")).unwrap();
+    let mut cfg = GlobalConfig::default();
+    cfg.base_url = base_url;
+    cfg.model = "plain-model".to_string();
+    cfg.auto = false;
+    cfg.batch_size = 1;
+    cfg.concurrency = 1;
+    cfg.delay = 0;
+    cfg.fix_rounds = 0;
+    st.save_global_config(&cfg).unwrap();
+
+    let mut sess = st.begin_import("ja", "");
+    sess.add_file_bytes(
+        "data/Map001.json",
+        r#"{"displayName":"村A","events":[null,{"pages":[{"list":[{"code":101,"indent":0,"parameters":["",0,0,2]},{"code":401,"indent":0,"parameters":["村B"]},{"code":101,"indent":0,"parameters":["",0,0,2]},{"code":401,"indent":0,"parameters":["村C"]},{"code":0,"indent":0,"parameters":[]}]}]}]}"#.as_bytes(),
+    )
+    .unwrap();
+    let proj = sess.finish().unwrap();
+
+    let client = LlmClient::new();
+    let sum = run_translation(&st, &client, &proj.id, "sk-test", RunOptions::default(), ct, None, None)
+        .await
+        .unwrap();
+    assert!(sum.stopped);
+    let rows = st.entries_for_project(&proj.id).unwrap();
+    assert!(rows.iter().any(|r| r.status == "done"), "completed batch must be flushed to SQLite");
+    assert!(rows.iter().any(|r| r.status == "pending"), "remaining batch must stay pending");
+    srv.abort();
+}

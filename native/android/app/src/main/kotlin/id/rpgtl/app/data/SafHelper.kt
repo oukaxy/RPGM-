@@ -141,8 +141,10 @@ class SafHelper(
         onProgress: (message: String, current: Int, total: Int) -> Unit,
     ) {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootName = queryDisplayName(treeUri, rootDocId)?.trim().orEmpty()
+        val initialPrefix = if (rootName.lowercase() in ALLOWED_DIRS) rootName else ""
         val targets = mutableListOf<Pair<String, Uri>>()
-        collectDataFiles(treeUri, rootDocId, "", targets)
+        collectDataFiles(treeUri, rootDocId, initialPrefix, targets)
 
         val total = targets.size.coerceAtLeast(1)
         targets.forEachIndexed { idx, (relPath, docUri) ->
@@ -160,6 +162,16 @@ class SafHelper(
                 }
             }
         }
+    }
+
+    private fun queryDisplayName(treeUri: Uri, docId: String): String? {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        return runCatching {
+            resolver.query(docUri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun collectDataFiles(

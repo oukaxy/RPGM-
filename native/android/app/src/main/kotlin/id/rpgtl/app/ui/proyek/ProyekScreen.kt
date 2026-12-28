@@ -73,15 +73,17 @@ fun ProyekScreen(
     }
 
     state.restorePreview?.let { prev ->
+        val blockedByRun = runningPid == prev.projectId
         AlertDialog(
             onDismissRequest = vm::cancelRestorePreview,
             title = { Text("Proyek sudah ada") },
             text = {
+                val warn = if (blockedByRun) "\n\nJeda terjemahan proyek ini dulu sebelum menimpa." else ""
                 Text(
                     "ID proyek ${prev.projectId} (${prev.engine}) sudah ada di perangkat.\n\n" +
                         "Di perangkat: ${prev.existingDone}/${prev.existingTotal} selesai\n" +
                         "Di cadangan (${prev.backupDate}): ${prev.backupDone}/${prev.backupTotal} selesai\n\n" +
-                        "Timpa proyek di perangkat dengan isi cadangan?",
+                        "Timpa proyek di perangkat dengan isi cadangan?$warn",
                 )
             },
             confirmButton = {
@@ -89,6 +91,7 @@ fun ProyekScreen(
                     label = "Timpa",
                     confirmLabel = "Yakin timpa?",
                     destructive = true,
+                    enabled = !blockedByRun,
                     onConfirm = vm::confirmOverwriteRestore,
                 )
             },
