@@ -1,8 +1,10 @@
 pub mod config;
+pub mod diff_guard;
 pub mod error;
 pub mod extract;
 pub mod glossary;
 pub mod marshal;
+pub mod patch;
 pub mod plugins;
 pub mod rgss3a;
 pub mod text;
