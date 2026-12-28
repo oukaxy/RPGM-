@@ -1015,6 +1015,13 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                         | "battleback2Name"
                         | "battleback1_name"
                         | "battleback2_name"
+                        | "encryptionKey"
+                        | "title1Name"
+                        | "title2Name"
+                        | "mainFontFilename"
+                        | "numberFontFilename"
+                        | "fontFilename"
+                        | "fallbackFonts"
                 ) {
                     return;
                 }
@@ -1044,7 +1051,7 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                     cmd_code
                 };
                 for (k, x) in map {
-                    if k.starts_with("__") {
+                    if k.starts_with("__") || matches!(k.as_str(), "_original" | "_orig" | "_translation") {
                         continue;
                     }
                     if next_cmd == Some(101) && k == "parameters" {

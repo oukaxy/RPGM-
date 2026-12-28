@@ -131,7 +131,7 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
             {
                 "pages": [{
                     "list": [
-                        {"code": 101, "indent": 0, "parameters": ["シロクマ face image file", 0, 0, 2, "Hero Speaker Name"]},
+                        {"code": 101, "indent": 0, "parameters": ["シロクマ face image file", 0, 0, 2, "Hero Speaker Name"], "_original": "古いテキストのバックアップです"},
                         {"code": 45, "indent": 0, "parameters": ["this.character(7).requestBall(1)"]},
                         {"code": 111, "indent": 0, "parameters": [12, "This is a long script branch"]},
                         {"code": 118, "indent": 0, "parameters": ["label start here now"]},
@@ -148,6 +148,7 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
                 }]
             }
         ],
+        "encryptionKey": "7a674153c63cff1ad7f0e261c369ab2c",
         "formula": "attack damage formula text",
         "b64": "AgAAAAgAAABkAAAAAQAAACAD",
         "note": "some internal plugin note text",
@@ -165,7 +166,7 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
     assert!(!labels.iter().any(|l| l.starts_with("kode 241 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 250 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 355 ")), "expected Audio path ignored, got {labels:?}");
-    assert!(!labels.iter().any(|l| l.ends_with(".formula") || l.ends_with(".b64") || l.ends_with(".note") || l.ends_with(".characterName") || l.ends_with(".battler_name")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.ends_with(".encryptionKey") || l.ends_with(".formula") || l.ends_with(".b64") || l.ends_with(".note") || l.ends_with(".characterName") || l.ends_with(".battler_name")), "got {labels:?}");
     let g101 = gaps.iter().find(|(k, _)| k.starts_with("kode 101 "));
     assert!(g101.is_some() && g101.unwrap().1.n == 1 && g101.unwrap().1.samples[0].contains("Hero Speaker"), "got {g101:?}");
     assert!(labels.iter().any(|l| l.starts_with("kode 320 ")), "expected 320 name change kept, got {labels:?}");
