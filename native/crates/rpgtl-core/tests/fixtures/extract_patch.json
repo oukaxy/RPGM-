@@ -1,0 +1,886 @@
+{
+  "allowText": "mz MyPlug.Show.text\nmv D_TEXT\nparam auto",
+  "allow": {
+    "mz": [
+      "MyPlug.Show.text"
+    ],
+    "mv": [
+      "D_TEXT"
+    ],
+    "param": [],
+    "auto": true,
+    "skip": []
+  },
+  "msgPlugins": [
+    "YEP_MessageCore"
+  ],
+  "mvMap": {
+    "displayName": "始まりの村",
+    "events": [
+      null,
+      {
+        "pages": [
+          {
+            "list": [
+              {
+                "code": 101,
+                "indent": 0,
+                "parameters": [
+                  "Actor1",
+                  0,
+                  0,
+                  2,
+                  "アリス"
+                ]
+              },
+              {
+                "code": 401,
+                "indent": 0,
+                "parameters": [
+                  "こんにちは！\\C[2]勇者様\\C[0]！"
+                ]
+              },
+              {
+                "code": 401,
+                "indent": 0,
+                "parameters": [
+                  "今日はいい天気ですね。"
+                ]
+              },
+              {
+                "code": 102,
+                "indent": 0,
+                "parameters": [
+                  [
+                    "はい",
+                    "いいえ"
+                  ],
+                  1,
+                  0,
+                  2,
+                  0
+                ]
+              },
+              {
+                "code": 402,
+                "indent": 0,
+                "parameters": [
+                  0,
+                  "はい"
+                ]
+              },
+              {
+                "code": 404,
+                "indent": 0,
+                "parameters": []
+              },
+              {
+                "code": 355,
+                "indent": 0,
+                "parameters": [
+                  "msg = \"今日はいい天気だ\""
+                ]
+              },
+              {
+                "code": 108,
+                "indent": 0,
+                "parameters": [
+                  "\\>注意：ここからイベントが始まります"
+                ]
+              },
+              {
+                "code": 357,
+                "indent": 0,
+                "parameters": [
+                  "MyPlug",
+                  "Show",
+                  "Show",
+                  {
+                    "text": "プラグイン本文"
+                  }
+                ]
+              },
+              {
+                "code": 356,
+                "indent": 0,
+                "parameters": [
+                  "D_TEXT テスト表示 32"
+                ]
+              },
+              {
+                "code": 0,
+                "indent": 0,
+                "parameters": []
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mvActors": [
+    null,
+    {
+      "name": "アリス",
+      "nickname": "聖女",
+      "profile": "村の少女。",
+      "note": "<図鑑特徴:優しい性格>"
+    }
+  ],
+  "mvSystem": {
+    "gameTitle": "サンプルゲーム",
+    "currencyUnit": "G",
+    "terms": {
+      "basic": [
+        "レベル"
+      ],
+      "commands": [
+        "戦う"
+      ],
+      "messages": {
+        "alwaysDash": "常時ダッシュ"
+      }
+    },
+    "skillTypes": [
+      "",
+      "魔法"
+    ],
+    "weaponTypes": [
+      ""
+    ],
+    "armorTypes": [
+      ""
+    ],
+    "equipTypes": [
+      ""
+    ],
+    "elements": [
+      "",
+      "炎"
+    ],
+    "variables": [
+      "",
+      "内部変数"
+    ],
+    "switches": [
+      "",
+      "内部スイッチ"
+    ]
+  },
+  "pluginsJsText": "var $plugins =\n[{\"name\":\"YEP_MessageCore\",\"status\":true,\"description\":\"desc\",\"parameters\":{\"Word Wrap\":\"true\"}},{\"name\":\"Torigoya_Achievement2\",\"status\":true,\"description\":\"desc\",\"parameters\":{\"Item List\":\"[\\\"{\\\\\\\"key\\\\\\\":\\\\\\\"first_win\\\\\\\",\\\\\\\"title\\\\\\\":\\\\\\\"初勝利\\\\\\\",\\\\\\\"description\\\\\\\":\\\\\\\"\\\\\\\\\\\\\\\"最初の戦いに勝った\\\\\\\\\\\\\\\"\\\\\\\"}\\\"]\",\"ItemDrawScript\":\"this.drawTextEx(\\\"\\\\\\\\c[23]所持金\\\\\\\\c[0]\\\", 0, 0);\"}}];\n",
+  "aceMap": {
+    "__c": "RPG::Map",
+    "display_name": "最初の街",
+    "events": {
+      "1": {
+        "__c": "RPG::Event",
+        "pages": [
+          {
+            "__c": "RPG::Event::Page",
+            "list": [
+              {
+                "__c": "RPG::EventCommand",
+                "code": 101,
+                "indent": 0,
+                "parameters": [
+                  "Actor1",
+                  0,
+                  0,
+                  2
+                ]
+              },
+              {
+                "__c": "RPG::EventCommand",
+                "code": 401,
+                "indent": 0,
+                "parameters": [
+                  "ようこそ！"
+                ]
+              },
+              {
+                "__c": "RPG::EventCommand",
+                "code": 0,
+                "indent": 0,
+                "parameters": []
+              }
+            ]
+          }
+        ]
+      },
+      "__h": "i"
+    }
+  },
+  "extracted": {
+    "mvMap": [
+      {
+        "file": "data/Map001.json",
+        "path": "[\"displayName\"]",
+        "kind": "field",
+        "category": "map",
+        "original": "始まりの村",
+        "translation": "",
+        "status": "pending",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",0,\"parameters\",4]",
+        "kind": "speaker",
+        "category": "speaker",
+        "original": "アリス",
+        "translation": "",
+        "status": "pending",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",0]",
+        "kind": "block",
+        "category": "dialog",
+        "original": "こんにちは！\\C[2]勇者様\\C[0]！\n今日はいい天気ですね。",
+        "translation": "",
+        "status": "pending",
+        "order": 2,
+        "lineCount": 2,
+        "meta": {
+          "speaker": "アリス",
+          "face": true
+        },
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",3,\"parameters\",0,0]",
+        "kind": "choice",
+        "category": "choice",
+        "original": "はい",
+        "translation": "",
+        "status": "pending",
+        "order": 3,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",3,\"parameters\",0,1]",
+        "kind": "choice",
+        "category": "choice",
+        "original": "いいえ",
+        "translation": "",
+        "status": "pending",
+        "order": 4,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",6,\"parameters\",0,\"#s\",0]",
+        "kind": "field",
+        "category": "script-teks",
+        "original": "今日はいい天気だ",
+        "translation": "",
+        "status": "pending",
+        "order": 5,
+        "lineCount": 1,
+        "meta": {
+          "lead": "",
+          "trail": ""
+        },
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",7,\"parameters\",0]",
+        "kind": "field",
+        "category": "comment",
+        "original": "\\>注意：ここからイベントが始まります",
+        "translation": "",
+        "status": "pending",
+        "order": 6,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",8,\"parameters\",3,\"text\"]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "プラグイン本文",
+        "translation": "",
+        "status": "pending",
+        "order": 7,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",9,\"parameters\",0]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "テスト表示",
+        "translation": "",
+        "status": "pending",
+        "order": 8,
+        "lineCount": 1,
+        "meta": {
+          "prefix": "D_TEXT ",
+          "suffix": " 32"
+        },
+        "source": "ja",
+        "error": ""
+      }
+    ],
+    "mvActors": [
+      {
+        "file": "data/Actors.json",
+        "path": "[1,\"name\"]",
+        "kind": "field",
+        "category": "actors",
+        "original": "アリス",
+        "translation": "",
+        "status": "pending",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Actors.json",
+        "path": "[1,\"nickname\"]",
+        "kind": "field",
+        "category": "actors-label",
+        "original": "聖女",
+        "translation": "",
+        "status": "pending",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Actors.json",
+        "path": "[1,\"profile\"]",
+        "kind": "field",
+        "category": "actors",
+        "original": "村の少女。",
+        "translation": "",
+        "status": "pending",
+        "order": 2,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Actors.json",
+        "path": "[1,\"note\",\"図鑑特徴\",0]",
+        "kind": "field",
+        "category": "note-tag",
+        "original": "優しい性格",
+        "translation": "",
+        "status": "pending",
+        "order": 3,
+        "lineCount": 1,
+        "meta": {
+          "lead": "",
+          "trail": "",
+          "crlf": false
+        },
+        "source": "ja",
+        "error": ""
+      }
+    ],
+    "mvSystem": [
+      {
+        "file": "data/System.json",
+        "path": "[\"gameTitle\"]",
+        "kind": "field",
+        "category": "system",
+        "original": "サンプルゲーム",
+        "translation": "",
+        "status": "pending",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/System.json",
+        "path": "[\"terms\",\"basic\",0]",
+        "kind": "field",
+        "category": "system",
+        "original": "レベル",
+        "translation": "",
+        "status": "pending",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/System.json",
+        "path": "[\"terms\",\"commands\",0]",
+        "kind": "field",
+        "category": "system",
+        "original": "戦う",
+        "translation": "",
+        "status": "pending",
+        "order": 2,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/System.json",
+        "path": "[\"terms\",\"messages\",\"alwaysDash\"]",
+        "kind": "field",
+        "category": "system",
+        "original": "常時ダッシュ",
+        "translation": "",
+        "status": "pending",
+        "order": 3,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/System.json",
+        "path": "[\"skillTypes\",1]",
+        "kind": "field",
+        "category": "system",
+        "original": "魔法",
+        "translation": "",
+        "status": "pending",
+        "order": 4,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/System.json",
+        "path": "[\"elements\",1]",
+        "kind": "field",
+        "category": "system",
+        "original": "炎",
+        "translation": "",
+        "status": "pending",
+        "order": 5,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      }
+    ],
+    "plugins": [
+      {
+        "file": "js/plugins.js",
+        "path": "[1,\"parameters\",\"Item List\",\"@json\",0,\"@json\",\"title\"]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "初勝利",
+        "translation": "",
+        "status": "pending",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "js/plugins.js",
+        "path": "[1,\"parameters\",\"Item List\",\"@json\",0,\"@json\",\"description\"]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "最初の戦いに勝った",
+        "translation": "",
+        "status": "pending",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {
+          "quoted": true
+        },
+        "source": "ja",
+        "error": ""
+      }
+    ],
+    "aceMap": [
+      {
+        "file": "Data/Map001.rvdata2",
+        "path": "[\"display_name\"]",
+        "kind": "field",
+        "category": "map",
+        "original": "最初の街",
+        "translation": "",
+        "status": "pending",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "Data/Map001.rvdata2",
+        "path": "[\"events\",\"1\",\"pages\",0,\"list\",0]",
+        "kind": "block",
+        "category": "dialog",
+        "original": "ようこそ！",
+        "translation": "",
+        "status": "pending",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {
+          "speaker": "",
+          "face": true
+        },
+        "source": "ja",
+        "error": ""
+      }
+    ]
+  },
+  "mapGaps": [],
+  "patch": {
+    "entries": [
+      {
+        "file": "data/Map001.json",
+        "path": "[\"displayName\"]",
+        "kind": "field",
+        "category": "map",
+        "original": "始まりの村",
+        "translation": "Desa Awal",
+        "status": "done",
+        "order": 0,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",0,\"parameters\",4]",
+        "kind": "speaker",
+        "category": "speaker",
+        "original": "アリス",
+        "translation": "Alice",
+        "status": "done",
+        "order": 1,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",0]",
+        "kind": "block",
+        "category": "dialog",
+        "original": "こんにちは！\\C[2]勇者様\\C[0]！\n今日はいい天気ですね。",
+        "translation": "Halo! \\C[2]Pahlawan\\C[0]! Hari ini cuacanya cerah sekali untuk berpetualang.",
+        "status": "done",
+        "order": 2,
+        "lineCount": 2,
+        "meta": {
+          "speaker": "アリス",
+          "face": true
+        },
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",3,\"parameters\",0,0]",
+        "kind": "choice",
+        "category": "choice",
+        "original": "はい",
+        "translation": "Ya",
+        "status": "done",
+        "order": 3,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",3,\"parameters\",0,1]",
+        "kind": "choice",
+        "category": "choice",
+        "original": "いいえ",
+        "translation": "Tidak",
+        "status": "done",
+        "order": 4,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",6,\"parameters\",0,\"#s\",0]",
+        "kind": "field",
+        "category": "script-teks",
+        "original": "今日はいい天気だ",
+        "translation": "Hari ini cerah",
+        "status": "done",
+        "order": 5,
+        "lineCount": 1,
+        "meta": {
+          "lead": "",
+          "trail": ""
+        },
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",7,\"parameters\",0]",
+        "kind": "field",
+        "category": "comment",
+        "original": "\\>注意：ここからイベントが始まります",
+        "translation": "\\>Perhatian: event dimulai dari sini",
+        "status": "done",
+        "order": 6,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",8,\"parameters\",3,\"text\"]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "プラグイン本文",
+        "translation": "Teks plugin",
+        "status": "done",
+        "order": 7,
+        "lineCount": 1,
+        "meta": {},
+        "source": "ja",
+        "error": ""
+      },
+      {
+        "file": "data/Map001.json",
+        "path": "[\"events\",1,\"pages\",0,\"list\",9,\"parameters\",0]",
+        "kind": "field",
+        "category": "plugin",
+        "original": "テスト表示",
+        "translation": "Tampilan tes",
+        "status": "done",
+        "order": 8,
+        "lineCount": 1,
+        "meta": {
+          "prefix": "D_TEXT ",
+          "suffix": " 32"
+        },
+        "source": "ja",
+        "error": ""
+      }
+    ],
+    "ok": true,
+    "problems": [],
+    "warnings": [],
+    "stat": {
+      "files": 1,
+      "applied": 9,
+      "pending": 0,
+      "error": 0,
+      "skipped": 0,
+      "wrapped": 1,
+      "paged": 1,
+      "tagged": 0,
+      "long": 0,
+      "mismatch": 0
+    },
+    "patchedMap": {
+      "displayName": "Desa Awal",
+      "events": [
+        null,
+        {
+          "pages": [
+            {
+              "list": [
+                {
+                  "code": 101,
+                  "indent": 0,
+                  "parameters": [
+                    "Actor1",
+                    0,
+                    0,
+                    2,
+                    "Alice"
+                  ]
+                },
+                {
+                  "code": 401,
+                  "indent": 0,
+                  "parameters": [
+                    "Halo! \\C[2]Pahlawan\\C[0]! Hari ini"
+                  ]
+                },
+                {
+                  "code": 401,
+                  "indent": 0,
+                  "parameters": [
+                    "cuacanya cerah sekali untuk"
+                  ]
+                },
+                {
+                  "code": 101,
+                  "indent": 0,
+                  "parameters": [
+                    "Actor1",
+                    0,
+                    0,
+                    2,
+                    "Alice"
+                  ]
+                },
+                {
+                  "code": 401,
+                  "indent": 0,
+                  "parameters": [
+                    "berpetualang."
+                  ]
+                },
+                {
+                  "code": 102,
+                  "indent": 0,
+                  "parameters": [
+                    [
+                      "Ya",
+                      "Tidak"
+                    ],
+                    1,
+                    0,
+                    2,
+                    0
+                  ]
+                },
+                {
+                  "code": 402,
+                  "indent": 0,
+                  "parameters": [
+                    0,
+                    "Ya"
+                  ]
+                },
+                {
+                  "code": 404,
+                  "indent": 0,
+                  "parameters": []
+                },
+                {
+                  "code": 355,
+                  "indent": 0,
+                  "parameters": [
+                    "msg = \"Hari ini cerah\""
+                  ]
+                },
+                {
+                  "code": 108,
+                  "indent": 0,
+                  "parameters": [
+                    "\\>Perhatian: event dimulai dari sini"
+                  ]
+                },
+                {
+                  "code": 357,
+                  "indent": 0,
+                  "parameters": [
+                    "MyPlug",
+                    "Show",
+                    "Show",
+                    {
+                      "text": "Teks plugin"
+                    }
+                  ]
+                },
+                {
+                  "code": 356,
+                  "indent": 0,
+                  "parameters": [
+                    "D_TEXT Tampilan tes 32"
+                  ]
+                },
+                {
+                  "code": 0,
+                  "indent": 0,
+                  "parameters": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "diffGuardTampered": [
+    "data/Map001.json [\"events\",1,\"pages\",0,\"list\",5,\"code\"]: nilai berubah"
+  ],
+  "scriptsFixture": {
+    "bytesB64": "BAhbBlsIaQZJIglNYWluBjoGRVQiT3icU1ZIzs/NTc0r4bJNSk3PzOPKTM/LL0pNUbBVUHrcOPlx0+THjasfNy583Lheics2NS+FqyS1ogSL7JMd055P7VHiAgBxdiW0",
+    "expected": {
+      "total": 1,
+      "found": [
+        [
+          "Main",
+          1,
+          [
+            "こんにちは世界"
+          ]
+        ]
+      ]
+    }
+  },
+  "normalizePaths": [
+    {
+      "input": "game/www/data/Map001.json",
+      "expected": "www/data/Map001.json"
+    },
+    {
+      "input": "data/System.json",
+      "expected": "data/System.json"
+    },
+    {
+      "input": "Data/Map002.rvdata2",
+      "expected": "Data/Map002.rvdata2"
+    },
+    {
+      "input": "game/Data/CommonEvents.rvdata2",
+      "expected": "Data/CommonEvents.rvdata2"
+    },
+    {
+      "input": "audio/bgm/Theme.ogg",
+      "expected": null
+    },
+    {
+      "input": "data/sub/extra.json",
+      "expected": null
+    }
+  ]
+}

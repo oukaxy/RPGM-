@@ -1,0 +1,307 @@
+{
+  "cases": [
+    {
+      "name": "nil",
+      "view": null,
+      "bytesB64": "BAgw",
+      "round": null
+    },
+    {
+      "name": "bool_true",
+      "view": true,
+      "bytesB64": "BAhU",
+      "round": true
+    },
+    {
+      "name": "bool_false",
+      "view": false,
+      "bytesB64": "BAhG",
+      "round": false
+    },
+    {
+      "name": "fixnum_boundaries",
+      "view": [
+        0,
+        1,
+        122,
+        123,
+        -1,
+        -123,
+        -124,
+        255,
+        256,
+        -256,
+        65536,
+        -65536,
+        1073741823,
+        -1073741824
+      ],
+      "bytesB64": "BAhbE2kAaQZpf2kBe2n6aYBp/4RpAf9pAgABaf8AaQMAAAFp/gAAaQT///8/afwAAADA",
+      "round": [
+        0,
+        1,
+        122,
+        123,
+        -1,
+        -123,
+        -124,
+        255,
+        256,
+        -256,
+        65536,
+        -65536,
+        1073741823,
+        -1073741824
+      ]
+    },
+    {
+      "name": "bignum",
+      "view": [
+        {
+          "__big": "1073741824"
+        },
+        {
+          "__big": "-99999999999999999999"
+        }
+      ],
+      "bytesB64": "BAhbB2wrBwAAAEBsLQr//w9jLV7HawUA",
+      "round": [
+        {
+          "__big": "1073741824"
+        },
+        {
+          "__big": "-99999999999999999999"
+        }
+      ]
+    },
+    {
+      "name": "utf8_and_ascii_and_raw",
+      "view": [
+        "こんにちは",
+        {
+          "__a": "ASCII_8BIT"
+        },
+        {
+          "__s": "gqCCog==",
+          "__iv": [
+            [
+              "E",
+              false
+            ]
+          ]
+        }
+      ],
+      "bytesB64": "BAhbCEkiFOOBk+OCk+OBq+OBoeOBrwY6BkVUSSIPQVNDSUlfOEJJVAY7AEZJIgmCoIKiBjsARg==",
+      "round": [
+        "こんにちは",
+        {
+          "__a": "ASCII_8BIT"
+        },
+        {
+          "__s": "gqCCog==",
+          "__iv": [
+            [
+              "E",
+              false
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "symbol_links",
+      "view": [
+        {
+          "__y": "hello"
+        },
+        {
+          "__y": "hello"
+        },
+        {
+          "__y": "日本語"
+        }
+      ],
+      "bytesB64": "BAhbCDoKaGVsbG87AEk6DuaXpeacrOiqngY6BkVU",
+      "round": [
+        {
+          "__y": "hello"
+        },
+        {
+          "__y": "hello"
+        },
+        {
+          "__y": "日本語"
+        }
+      ]
+    },
+    {
+      "name": "float_dup",
+      "view": [
+        {
+          "__f": "1.5"
+        },
+        {
+          "__f": "1.5"
+        },
+        {
+          "__f": "0"
+        },
+        {
+          "__f": "3.14159"
+        }
+      ],
+      "bytesB64": "BAhbCWYIMS41QAZmBjBmDDMuMTQxNTk=",
+      "round": [
+        {
+          "__f": "1.5"
+        },
+        {
+          "__f": "1.5"
+        },
+        {
+          "__f": "0"
+        },
+        {
+          "__f": "3.14159"
+        }
+      ]
+    },
+    {
+      "name": "hashes",
+      "view": [
+        {
+          "1": "satu",
+          "2": "dua",
+          "__h": "i",
+          "__ord": [
+            "2",
+            "1"
+          ]
+        },
+        {
+          "__h": "s",
+          "b": "B",
+          "a": "A",
+          "__ord": [
+            "b",
+            "a"
+          ]
+        },
+        {
+          "__hp": [
+            [
+              {
+                "__y": "k"
+              },
+              42
+            ]
+          ],
+          "__hd": null
+        }
+      ],
+      "bytesB64": "BAhbCHsHaQdJIghkdWEGOgZFVGkGSSIJc2F0dQY7AFR7B0kiBmIGOwBUSSIGQgY7AFRJIgZhBjsAVEkiBkEGOwBUfQY6BmtpLzA=",
+      "round": [
+        {
+          "1": "satu",
+          "2": "dua",
+          "__h": "i",
+          "__ord": [
+            "2",
+            "1"
+          ]
+        },
+        {
+          "__h": "s",
+          "b": "B",
+          "a": "A"
+        },
+        {
+          "__hp": [
+            [
+              {
+                "__y": "k"
+              },
+              42
+            ]
+          ],
+          "__hd": null
+        }
+      ]
+    },
+    {
+      "name": "event_command_obj",
+      "view": {
+        "__c": "RPG::EventCommand",
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "こんにちは！"
+        ]
+      },
+      "bytesB64": "BAhvOhZSUEc6OkV2ZW50Q29tbWFuZAg6CkBjb2RlaQKRAToMQGluZGVudGkAOhBAcGFyYW1ldGVyc1sGSSIX44GT44KT44Gr44Gh44Gv77yBBjoGRVQ=",
+      "round": {
+        "__c": "RPG::EventCommand",
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "こんにちは！"
+        ]
+      }
+    },
+    {
+      "name": "userdef_and_usermarshal_and_re",
+      "view": [
+        {
+          "__u": "Color",
+          "b64": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+        },
+        {
+          "__U": "CustomType",
+          "v": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "__re": "Zm9vXGQr",
+          "o": 1
+        },
+        {
+          "__k": "c",
+          "n": "RPG::Map"
+        }
+      ],
+      "bytesB64": "BAhbCXU6CkNvbG9yJQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHVToPQ3VzdG9tVHlwZVsIaQZpB2kILwtmb29cZCsBYw1SUEc6Ok1hcA==",
+      "round": [
+        {
+          "__u": "Color",
+          "b64": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+        },
+        {
+          "__U": "CustomType",
+          "v": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "__re": "Zm9vXGQr",
+          "o": 1
+        },
+        {
+          "__k": "c",
+          "n": "RPG::Map"
+        }
+      ]
+    }
+  ],
+  "objectLinkCase": {
+    "bytesB64": "BAhbB0kiCUhhbG8GOgZFVEAG",
+    "expectedView": [
+      "Halo",
+      "Halo"
+    ]
+  }
+}

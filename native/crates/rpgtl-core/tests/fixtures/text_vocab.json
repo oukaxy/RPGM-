@@ -1,0 +1,971 @@
+{
+  "langInfo": [
+    {
+      "input": "こんにちは、勇者よ！",
+      "expected": {
+        "lang": "ja",
+        "mixed": false,
+        "sure": true,
+        "id": 0,
+        "en": 0
+      }
+    },
+    {
+      "input": "Hello world, welcome to the village!",
+      "expected": {
+        "lang": "en",
+        "mixed": false,
+        "sure": true,
+        "id": 0,
+        "en": 6
+      }
+    },
+    {
+      "input": "Halo semua, selamat datang di desa kami.",
+      "expected": {
+        "lang": "id",
+        "mixed": false,
+        "sure": true,
+        "id": 6,
+        "en": 0
+      }
+    },
+    {
+      "input": "Potion",
+      "expected": {
+        "lang": "en",
+        "mixed": false,
+        "sure": false,
+        "id": 0,
+        "en": 1
+      }
+    },
+    {
+      "input": "12345 !!!",
+      "expected": {
+        "lang": null,
+        "mixed": false,
+        "sure": false,
+        "id": 0,
+        "en": 0
+      }
+    },
+    {
+      "input": "これはTestです",
+      "expected": {
+        "lang": "ja",
+        "mixed": true,
+        "sure": true,
+        "id": 0,
+        "en": 0
+      }
+    },
+    {
+      "input": "Saya menyerang goblin dengan pedang api.",
+      "expected": {
+        "lang": "id",
+        "mixed": false,
+        "sure": true,
+        "id": 3,
+        "en": 0
+      }
+    },
+    {
+      "input": "The quick brown fox jumps over the lazy dog.",
+      "expected": {
+        "lang": "en",
+        "mixed": false,
+        "sure": true,
+        "id": 0,
+        "en": 6
+      }
+    },
+    {
+      "input": "Dan aku akan pergi ke sana hari ini.",
+      "expected": {
+        "lang": "id",
+        "mixed": false,
+        "sure": true,
+        "id": 7,
+        "en": 0
+      }
+    },
+    {
+      "input": "Dan said hello to Hari.",
+      "expected": {
+        "lang": "en",
+        "mixed": false,
+        "sure": true,
+        "id": 0,
+        "en": 3
+      }
+    },
+    {
+      "input": "Aku membeli ramuan pemulih di toko.",
+      "expected": {
+        "lang": "id",
+        "mixed": false,
+        "sure": true,
+        "id": 3,
+        "en": 0
+      }
+    }
+  ],
+  "langAllowedEn": [
+    {
+      "input": "こんにちは、勇者よ！",
+      "expected": false
+    },
+    {
+      "input": "Hello world, welcome to the village!",
+      "expected": true
+    },
+    {
+      "input": "Halo semua, selamat datang di desa kami.",
+      "expected": false
+    },
+    {
+      "input": "Potion",
+      "expected": true
+    },
+    {
+      "input": "12345 !!!",
+      "expected": true
+    },
+    {
+      "input": "これはTestです",
+      "expected": false
+    },
+    {
+      "input": "Saya menyerang goblin dengan pedang api.",
+      "expected": false
+    },
+    {
+      "input": "The quick brown fox jumps over the lazy dog.",
+      "expected": true
+    },
+    {
+      "input": "Dan aku akan pergi ke sana hari ini.",
+      "expected": false
+    },
+    {
+      "input": "Dan said hello to Hari.",
+      "expected": true
+    },
+    {
+      "input": "Aku membeli ramuan pemulih di toko.",
+      "expected": false
+    }
+  ],
+  "maskUnmask": [
+    {
+      "input": "\\C[2]Hello \\N[1]!\\C[0]",
+      "masked": "Hello ⟦0⟧!",
+      "tokens": [
+        "\\N[1]"
+      ],
+      "lead": "\\C[2]",
+      "trail": "\\C[0]",
+      "unmasked": {
+        "ok": true,
+        "text": "\\C[2]Hello \\N[1]!\\C[0]"
+      }
+    },
+    {
+      "input": "\\V[\\V[1]] gold %1$s %d &amp; {choice}",
+      "masked": "gold",
+      "tokens": [],
+      "lead": "\\V[\\V[1]] ",
+      "trail": " %1$s %d &amp; {choice}",
+      "unmasked": {
+        "ok": true,
+        "text": "\\V[\\V[1]] gold %1$s %d &amp; {choice}"
+      }
+    },
+    {
+      "input": "\\AA[F]Testing \\FH[ON]mode\\FH[OFF]",
+      "masked": "Testing ⟦0⟧mode",
+      "tokens": [
+        "\\FH[ON]"
+      ],
+      "lead": "\\AA[F]",
+      "trail": "\\FH[OFF]",
+      "unmasked": {
+        "ok": true,
+        "text": "\\AA[F]Testing \\FH[ON]mode\\FH[OFF]"
+      }
+    },
+    {
+      "input": "\\C[1]\\V[2]",
+      "masked": "⟦0⟧⟦1⟧",
+      "tokens": [
+        "\\C[1]",
+        "\\V[2]"
+      ],
+      "lead": "",
+      "trail": "",
+      "unmasked": {
+        "ok": true,
+        "text": "\\C[1]\\V[2]"
+      }
+    },
+    {
+      "input": "Plain text with no codes",
+      "masked": "Plain text with no codes",
+      "tokens": [],
+      "lead": "",
+      "trail": "",
+      "unmasked": {
+        "ok": true,
+        "text": "Plain text with no codes"
+      }
+    },
+    {
+      "input": "if(s[12]) en(s[3]) $gameVariables.value(1) \\nw[#{Chara.X}]#{Scenario.Msg1}",
+      "masked": "(1) ⟦0⟧w[⟦1⟧]",
+      "tokens": [
+        "\\n",
+        "#{Chara.X}"
+      ],
+      "lead": "if(s[12]) en(s[3]) $gameVariables.value",
+      "trail": "#{Scenario.Msg1}",
+      "unmasked": {
+        "ok": true,
+        "text": "if(s[12]) en(s[3]) $gameVariables.value(1) \\nw[#{Chara.X}]#{Scenario.Msg1}"
+      }
+    },
+    {
+      "input": "\\I[5]ポーション\\C[0]",
+      "masked": "ポーション",
+      "tokens": [],
+      "lead": "\\I[5]",
+      "trail": "\\C[0]",
+      "unmasked": {
+        "ok": true,
+        "text": "\\I[5]ポーション\\C[0]"
+      }
+    },
+    {
+      "input": "\\{Loud!\\}",
+      "masked": "Loud!",
+      "tokens": [],
+      "lead": "\\{",
+      "trail": "\\}",
+      "unmasked": {
+        "ok": true,
+        "text": "\\{Loud!\\}"
+      }
+    }
+  ],
+  "kwLost": [
+    {
+      "orig": "if(s[12]) return true",
+      "tr": "if(s[12]) return true",
+      "expected": false
+    },
+    {
+      "orig": "if(s[12]) return true",
+      "tr": "jika(s[12]) return true",
+      "expected": true
+    },
+    {
+      "orig": "if (a == 1 && b == 2) return false",
+      "tr": "if (a == 1 && b == 2) return salah",
+      "expected": true
+    },
+    {
+      "orig": "Aku pergi jika kamu setuju.",
+      "tr": "Aku pergi kalau kamu setuju.",
+      "expected": false
+    },
+    {
+      "orig": "x = 1; while(x < 3) return nil",
+      "tr": "x = 1; while(x < 3) return nil",
+      "expected": false
+    }
+  ],
+  "codeProblem": [
+    {
+      "orig": "Hello ⟦0⟧",
+      "tr": "Halo ⟦0⟧",
+      "expected": ""
+    },
+    {
+      "orig": "Hello ⟦0⟧",
+      "tr": "Halo \\C[2]⟦0⟧",
+      "expected": "AI menulis kode game sendiri (bukan token). Coba terjemahkan ulang"
+    },
+    {
+      "orig": "<名前>こんにちは",
+      "tr": "<Nama>Halo",
+      "expected": ""
+    },
+    {
+      "orig": "if(s[1]) x = 2",
+      "tr": "jika(s[1]) x = 2",
+      "expected": "AI menulis kode game sendiri (bukan token). Coba terjemahkan ulang"
+    },
+    {
+      "orig": "Test ⟦0⟧",
+      "tr": "Tes <br> ⟦0⟧",
+      "expected": "AI menulis kode game sendiri (bukan token). Coba terjemahkan ulang"
+    }
+  ],
+  "visWidth": [
+    {
+      "input": "Hello",
+      "expected": 5
+    },
+    {
+      "input": "こんにちは",
+      "expected": 10
+    },
+    {
+      "input": "\\C[2]Hi\\N[1]\\I[3]!",
+      "expected": 9
+    },
+    {
+      "input": "a\\V[1]b",
+      "expected": 6
+    }
+  ],
+  "wrapLines": [
+    {
+      "text": "Ini adalah kalimat dialog yang cukup panjang untuk menguji pemecahan baris otomatis di kotak pesan RPG Maker.",
+      "width": 30,
+      "expected": [
+        "Ini adalah kalimat dialog yang",
+        "cukup panjang untuk menguji",
+        "pemecahan baris otomatis di",
+        "kotak pesan RPG Maker."
+      ]
+    },
+    {
+      "text": "Baris pendek\nDua baris",
+      "width": 40,
+      "expected": null
+    },
+    {
+      "text": "KataSangatPanjangSekaliMelebihiBatas dan kata biasa lainnya",
+      "width": 15,
+      "expected": [
+        "KataSangatPanjangSekaliMelebihiBatas",
+        "dan kata biasa",
+        "lainnya"
+      ]
+    }
+  ],
+  "splitPages": [
+    {
+      "lines": [
+        "Satu.",
+        "Dua.",
+        "Tiga.",
+        "Empat.",
+        "Lima.",
+        "Enam."
+      ],
+      "rows": 4,
+      "expected": [
+        [
+          "Satu.",
+          "Dua.",
+          "Tiga."
+        ],
+        [
+          "Empat.",
+          "Lima.",
+          "Enam."
+        ]
+      ]
+    },
+    {
+      "lines": [
+        "Satu",
+        "Dua",
+        "Tiga!",
+        "Empat",
+        "Lima",
+        "Enam",
+        "Tujuh",
+        "Delapan",
+        "Sembilan"
+      ],
+      "rows": 4,
+      "expected": [
+        [
+          "Satu",
+          "Dua",
+          "Tiga!"
+        ],
+        [
+          "Empat",
+          "Lima",
+          "Enam"
+        ],
+        [
+          "Tujuh",
+          "Delapan",
+          "Sembilan"
+        ]
+      ]
+    },
+    {
+      "lines": [
+        "A",
+        "B"
+      ],
+      "rows": 4,
+      "expected": [
+        [
+          "A",
+          "B"
+        ]
+      ]
+    }
+  ],
+  "cutRisk": [
+    {
+      "entry": {
+        "kind": "field",
+        "category": "items-label",
+        "path": "[\"1\",\"name\"]",
+        "original": "薬草",
+        "translation": "Ramuan Penyembuh Ajaib Sangat Panjang",
+        "status": "done",
+        "meta": {}
+      },
+      "cfg": {
+        "wrapWidth": 48,
+        "wrapFace": 38,
+        "wrapRows": 4
+      },
+      "expected": "lebar 37 (asli 4)"
+    },
+    {
+      "entry": {
+        "kind": "field",
+        "category": "items-label",
+        "path": "[\"1\",\"name\"]",
+        "original": "薬草",
+        "translation": "Herbal",
+        "status": "done",
+        "meta": {}
+      },
+      "cfg": {
+        "wrapWidth": 48,
+        "wrapFace": 38,
+        "wrapRows": 4
+      },
+      "expected": ""
+    },
+    {
+      "entry": {
+        "kind": "block",
+        "category": "dialog",
+        "path": "[\"events\",1,\"pages\",0,\"list\",0]",
+        "original": "こんにちは",
+        "translation": "KalimatSangatPanjangTanpaSpasiYangMelebihiLebarKotakDialogSekalipunDipecah",
+        "status": "done",
+        "meta": {
+          "face": true
+        }
+      },
+      "cfg": {
+        "wrapWidth": 48,
+        "wrapFace": 38,
+        "wrapRows": 4
+      },
+      "expected": "baris 74 (maks 38)"
+    },
+    {
+      "entry": {
+        "kind": "field",
+        "category": "items-deskripsi",
+        "path": "[\"1\",\"description\"]",
+        "original": "回復",
+        "translation": "Memulihkan sejumlah besar HP untuk seluruh anggota party dalam pertarungan yang sangat panjang dan melelahkan sekali.",
+        "status": "done",
+        "meta": {}
+      },
+      "cfg": {
+        "wrapWidth": 30,
+        "wrapFace": 24,
+        "wrapRows": 4
+      },
+      "expected": "4 baris (maks 2)"
+    }
+  ],
+  "labelLimit": [
+    {
+      "entry": {
+        "kind": "field",
+        "category": "items-label",
+        "original": "薬草"
+      },
+      "cfg": {
+        "labelMax": true
+      },
+      "expected": 9
+    },
+    {
+      "entry": {
+        "kind": "field",
+        "category": "choice",
+        "original": "はい"
+      },
+      "cfg": {
+        "labelMax": true
+      },
+      "expected": 9
+    },
+    {
+      "entry": {
+        "kind": "field",
+        "category": "actorname",
+        "original": "アレックス・フォン・シュタイン"
+      },
+      "cfg": {
+        "labelMax": true
+      },
+      "expected": 30
+    },
+    {
+      "entry": {
+        "kind": "block",
+        "category": "dialog",
+        "original": "こんにちは"
+      },
+      "cfg": {
+        "labelMax": true
+      },
+      "expected": 0
+    },
+    {
+      "entry": {
+        "kind": "field",
+        "category": "items-label",
+        "original": "薬草"
+      },
+      "cfg": {
+        "labelMax": false
+      },
+      "expected": 0
+    }
+  ],
+  "isTranslatable": [
+    {
+      "input": "こんにちは",
+      "src": "ja",
+      "expected": true
+    },
+    {
+      "input": "Hello",
+      "src": "ja",
+      "expected": false
+    },
+    {
+      "input": "Hello",
+      "src": "en",
+      "expected": true
+    },
+    {
+      "input": "\\C[2]",
+      "src": "all",
+      "expected": false
+    },
+    {
+      "input": "Halo",
+      "src": "auto",
+      "expected": true
+    },
+    {
+      "input": "こんにちは",
+      "src": "auto",
+      "expected": true
+    },
+    {
+      "input": "Bonjour",
+      "src": "all",
+      "expected": true
+    }
+  ],
+  "keyOnly": [
+    {
+      "input": "\\nw[#{Chara.X}]#{Scenario.Msg1}",
+      "expected": true
+    },
+    {
+      "input": "#{Scenario.Msg1} Halo dunia",
+      "expected": false
+    },
+    {
+      "input": "${UI.OK}",
+      "expected": true
+    },
+    {
+      "input": "{{name}}",
+      "expected": true
+    },
+    {
+      "input": "Normal dialog text",
+      "expected": false
+    }
+  ],
+  "fixKana": [
+    {
+      "input": "Ah... あっ、んっ",
+      "expected": "Ah... ah、nn"
+    },
+    {
+      "input": "ちょっと待って -> ちょっと",
+      "expected": "ちょっと待って -> ちょっと"
+    },
+    {
+      "input": "ああーっ！",
+      "expected": "aaah！"
+    },
+    {
+      "input": "漢字とかなの文章です",
+      "expected": "漢字とかなの文章です"
+    },
+    {
+      "input": "あいうえおかきくけこさしすせそ",
+      "expected": "あいうえおかきくけこさしすせそ"
+    },
+    {
+      "input": "キターッ！",
+      "expected": "kitaah！"
+    }
+  ],
+  "foreignWords": [
+    {
+      "tr": "Halo, obrigado muito!",
+      "orig": "こんにちは",
+      "expected": [
+        "obrigado",
+        "muito"
+      ]
+    },
+    {
+      "tr": "Mais-kun pergi ke pasar",
+      "orig": "Mais-kun went to the market",
+      "expected": []
+    },
+    {
+      "tr": "Dia berkata café itu enak",
+      "orig": "He said the cafe was good",
+      "expected": [
+        "café"
+      ]
+    },
+    {
+      "tr": "Dia berkata café itu enak",
+      "orig": "He said the café was good",
+      "expected": []
+    },
+    {
+      "tr": "Selamat pagi semuanya!",
+      "orig": "Good morning everyone!",
+      "expected": []
+    },
+    {
+      "tr": "Gracias amigo pero no",
+      "orig": "Thank you friend but no",
+      "expected": [
+        "gracias",
+        "pero"
+      ]
+    }
+  ],
+  "englishWords": [
+    {
+      "tr": "Aku sedang walking in the forest bersama Alice",
+      "expected": [
+        "walking",
+        "the",
+        "forest"
+      ]
+    },
+    {
+      "tr": "Selamat datang di Guild dan selamat menjalankan Quest",
+      "expected": []
+    },
+    {
+      "tr": "Aku pergi ke sana sekarang",
+      "expected": []
+    },
+    {
+      "tr": "Ini adalah _OS atau HELLO error",
+      "expected": [
+        "hello"
+      ]
+    },
+    {
+      "tr": "Dia suka Red dan Blue",
+      "expected": [
+        "red",
+        "blue"
+      ]
+    }
+  ],
+  "englishLeft": [
+    {
+      "tr": "Aku sedang walking in the forest bersama Alice",
+      "orig": "I am walking in the forest with Alice",
+      "expected": [
+        "walking",
+        "the",
+        "forest"
+      ]
+    },
+    {
+      "tr": "Selamat datang di Guild dan selamat menjalankan Quest",
+      "orig": "Welcome to the Guild",
+      "expected": []
+    },
+    {
+      "tr": "Aku pergi ke sana sekarang",
+      "orig": "I am going there now",
+      "expected": []
+    },
+    {
+      "tr": "Ini adalah _OS atau HELLO error",
+      "orig": "This is an error",
+      "expected": [
+        "hello"
+      ]
+    },
+    {
+      "tr": "Dia suka Red dan Blue",
+      "orig": "She likes red and blue",
+      "expected": [
+        "red",
+        "blue"
+      ]
+    }
+  ],
+  "garbled": [
+    {
+      "tr": "Aku sedang walking in the forest bersama Alice",
+      "orig": "I am walking in the forest with Alice",
+      "expected": []
+    },
+    {
+      "tr": "Selamat datang di Guild dan selamat menjalankan Quest",
+      "orig": "Welcome to the Guild",
+      "expected": []
+    },
+    {
+      "tr": "Aku pergi ke sana sekarang",
+      "orig": "I am going there now",
+      "expected": []
+    },
+    {
+      "tr": "Ini adalah _OS atau HELLO error",
+      "orig": "This is an error",
+      "expected": [
+        "_OS",
+        "HELLO"
+      ]
+    },
+    {
+      "tr": "Dia suka Red dan Blue",
+      "orig": "She likes red and blue",
+      "expected": []
+    }
+  ],
+  "stray": [
+    {
+      "input": "Halo semua・teman",
+      "expected": false
+    },
+    {
+      "input": "Haloー",
+      "expected": false
+    },
+    {
+      "input": "Halo こんにちは",
+      "expected": true
+    },
+    {
+      "input": "Halo Привет",
+      "expected": true
+    },
+    {
+      "input": "Halo 안녕",
+      "expected": true
+    },
+    {
+      "input": "Halo مرحبا",
+      "expected": true
+    },
+    {
+      "input": "Halo 世界",
+      "expected": true
+    }
+  ],
+  "numDiff": [
+    {
+      "orig": "Level 8",
+      "tr": "Level 9",
+      "expected": true
+    },
+    {
+      "orig": "10万ゴールド",
+      "tr": "100.000 emas",
+      "expected": false
+    },
+    {
+      "orig": "2割の確率",
+      "tr": "20% peluang",
+      "expected": false
+    },
+    {
+      "orig": "五割の確率",
+      "tr": "50% peluang",
+      "expected": false
+    },
+    {
+      "orig": "Four apples",
+      "tr": "4 apel",
+      "expected": false
+    },
+    {
+      "orig": "Level 12",
+      "tr": "Level dua belas",
+      "expected": false
+    },
+    {
+      "orig": "\\V[1] mendapat 500 emas",
+      "tr": "\\V[1] mendapat 500 emas",
+      "expected": false
+    }
+  ],
+  "lenOff": [
+    {
+      "orig": "This is a sufficiently long English sentence used to test length ratios.",
+      "tr": "Pendek.",
+      "expected": true
+    },
+    {
+      "orig": "This is a sufficiently long English sentence used to test length ratios.",
+      "tr": "Ini adalah kalimat bahasa Indonesia yang cukup panjang untuk menguji rasio panjang terjemahan.",
+      "expected": false
+    },
+    {
+      "orig": "短い",
+      "tr": "Ini terjemahan yang panjang sekali dari bahasa Jepang",
+      "expected": false
+    },
+    {
+      "orig": "This is a sufficiently long English sentence used to test length ratios.",
+      "tr": "a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a ",
+      "expected": true
+    }
+  ],
+  "leftUntranslated": [
+    {
+      "entry": {
+        "original": "こんにちは、勇者よ！",
+        "translation": "こんにちは、勇者よ！",
+        "tgt": "id"
+      },
+      "tgt": "id",
+      "expected": true
+    },
+    {
+      "entry": {
+        "original": "Hello my friend, welcome here.",
+        "translation": "Hello my friend, welcome here.",
+        "tgt": "id"
+      },
+      "tgt": "id",
+      "expected": true
+    },
+    {
+      "entry": {
+        "original": "Potion",
+        "translation": "Potion",
+        "tgt": "id"
+      },
+      "tgt": "id",
+      "expected": false
+    },
+    {
+      "entry": {
+        "original": "Halo semuanya",
+        "translation": "Halo semuanya",
+        "tgt": "id"
+      },
+      "tgt": "id",
+      "expected": false
+    }
+  ],
+  "similarity": [
+    {
+      "a": "Aku mendapat 5 apel merah.",
+      "b": "Aku mendapat 10 apel merah.",
+      "expected": 0.9019607843137255
+    },
+    {
+      "a": "Hello world",
+      "b": "Hello world",
+      "expected": 1
+    },
+    {
+      "a": "Selamat pagi",
+      "b": "Selamat malam",
+      "expected": 0.6086956521739131
+    }
+  ],
+  "glossary": {
+    "text": "# comment\nアリス = Alice\nポーション = Ramuan\n魔王: Raja Iblis",
+    "parsed": [
+      [
+        "ポーション",
+        "Ramuan"
+      ],
+      [
+        "アリス",
+        "Alice"
+      ]
+    ],
+    "termsFor": [
+      [
+        "ポーション",
+        "Ramuan"
+      ],
+      [
+        "アリス",
+        "Alice"
+      ]
+    ],
+    "glossMissing": [
+      [
+        "ポーション",
+        "Ramuan"
+      ]
+    ],
+    "notesParsed": [
+      [
+        "アリス",
+        "sopan, pakai saya/Anda"
+      ],
+      [
+        "バルト",
+        "kasar, pakai gue/lo"
+      ]
+    ],
+    "simNorm": [
+      {
+        "input": "Level 12 HP 500",
+        "expected": "level # hp #"
+      },
+      {
+        "input": "  Get  3   potions!",
+        "expected": "get # potions!"
+      }
+    ]
+  }
+}

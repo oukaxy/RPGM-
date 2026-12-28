@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "manifestShape": {
+    "app": "rpgtl-backup",
+    "version": 1,
+    "project": {
+      "id": "p123abc",
+      "engine": "MZ",
+      "src": "ja",
+      "tgt": "id",
+      "files": 1,
+      "total": 1,
+      "counts": {
+        "map": 1
+      },
+      "msgPlugins": [],
+      "broken": [],
+      "gaps": [],
+      "langSkip": {},
+      "pluginsSeen": false,
+      "paramNote": "",
+      "catV": 2,
+      "keySkipped": 0,
+      "updatedAt": 1735344000000
+    },
+    "entries": 1,
+    "done": 1,
+    "settings": {
+      "glossary": "アリス = Alice",
+      "style": "Indonesia santai ala dialog game atau subtitle anime (aku/kamu, nggak). Karakter formal (bangsawan, pelayan, narator, sistem) boleh baku. Ikuti register sumber: bila kasar, vulgar, atau mesum, terjemahkan setara; jangan dihaluskan, disensor, atau dikomentari. Teks UI ringkas dan netral.",
+      "charNotes": "アリス: sopan",
+      "pluginAllow": "param auto"
+    },
+    "orig": [
+      {
+        "file": "orig/0.txt",
+        "path": "data/Map001.json"
+      }
+    ]
+  },
+  "entries": [
+    {
+      "projectId": "p123abc",
+      "file": "data/Map001.json",
+      "path": "[\"displayName\"]",
+      "kind": "field",
+      "category": "map",
+      "original": "始まりの村",
+      "translation": "Desa Awal",
+      "status": "done",
+      "order": 0,
+      "lineCount": 1,
+      "meta": {},
+      "source": "ja",
+      "error": "",
+      "reviewed": false,
+      "hash": "dummy"
+    }
+  ],
+  "orig0": "{\"displayName\":\"始まりの村\",\"events\":[null]}"
+}

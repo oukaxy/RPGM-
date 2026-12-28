@@ -1,0 +1,8 @@
+/native/target/
+/native/android/.gradle/
+/native/android/build/
+/native/android/app/build/
+/native/android/app/src/main/jniLibs/
+/native/android/local.properties
+*.apk
+/.superpowers/
