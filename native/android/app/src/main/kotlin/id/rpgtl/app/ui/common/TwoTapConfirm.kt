@@ -79,7 +79,7 @@ fun TwoTapConfirmButton(
         }
     }
 
-    val handleClick = {
+    val handleClick: () -> Unit = {
         if (controller.tap(confirmKey)) {
             armed = false
             onConfirm()
