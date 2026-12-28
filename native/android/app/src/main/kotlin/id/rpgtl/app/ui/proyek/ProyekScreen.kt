@@ -13,19 +13,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,11 +34,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.service.JobUiState
+import id.rpgtl.app.ui.common.CompactButtonPadding
+import id.rpgtl.app.ui.common.KeyValueRow
+import id.rpgtl.app.ui.common.NoticeBanner
+import id.rpgtl.app.ui.common.SectionCard
+import id.rpgtl.app.ui.common.StatusBadge
 import id.rpgtl.app.ui.common.TwoTapConfirmButton
+import id.rpgtl.app.ui.common.formatCount
+import id.rpgtl.app.ui.theme.CardShape
+import id.rpgtl.app.ui.theme.ControlShape
 import uniffi.rpgtl_core.FfiProjectDetail
 import uniffi.rpgtl_core.FfiProjectSummary
 
@@ -81,8 +91,8 @@ fun ProyekScreen(
                 val warn = if (blockedByRun) "\n\nJeda terjemahan proyek ini dulu sebelum menimpa." else ""
                 Text(
                     "ID proyek ${prev.projectId} (${prev.engine}) sudah ada di perangkat.\n\n" +
-                        "Di perangkat: ${prev.existingDone}/${prev.existingTotal} selesai\n" +
-                        "Di cadangan (${prev.backupDate}): ${prev.backupDone}/${prev.backupTotal} selesai\n\n" +
+                        "Di perangkat: ${formatCount(prev.existingDone)}/${formatCount(prev.existingTotal)} selesai\n" +
+                        "Di cadangan (${prev.backupDate}): ${formatCount(prev.backupDone)}/${formatCount(prev.backupTotal)} selesai\n\n" +
                         "Timpa proyek di perangkat dengan isi cadangan?$warn",
                 )
             },
@@ -107,90 +117,97 @@ fun ProyekScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Proyek", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            text = "Proyek",
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
+        )
 
-        state.error?.let { msg ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(msg, modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onErrorContainer)
-            }
-        }
-        state.message?.let { msg ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                Text(msg, modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onPrimaryContainer)
-            }
-        }
+        state.error?.let { NoticeBanner(it, isError = true) }
+        state.message?.let { NoticeBanner(it, isError = false) }
 
         if (state.busy) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(state.progressMsg.ifBlank { "Memproses..." }, style = MaterialTheme.typography.bodyMedium)
-                    val total = state.progressTotal
-                    if (total > 0) {
-                        LinearProgressIndicator(
-                            progress = { (state.progressCur.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
+            SectionCard {
+                Text(state.progressMsg.ifBlank { "Memproses..." }, style = MaterialTheme.typography.bodyMedium)
+                val total = state.progressTotal
+                if (total > 0) {
+                    LinearProgressIndicator(
+                        progress = { (state.progressCur.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
                 }
             }
         }
 
         // Import Card
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Impor Game Baru", style = MaterialTheme.typography.titleMedium)
-                Text("Bahasa sumber:", style = MaterialTheme.typography.labelMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("auto" to "Otomatis", "ja" to "Jepang", "en" to "Inggris", "all" to "Semua").forEach { (code, label) ->
-                        FilterChip(
-                            selected = state.srcLang == code,
-                            onClick = { vm.setSrcLang(code) },
-                            label = { Text(label) },
-                        )
-                    }
+        SectionCard {
+            Text("Impor Game Baru", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+            Text("Bahasa sumber", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("auto" to "Otomatis", "ja" to "Jepang", "en" to "Inggris", "all" to "Semua").forEach { (code, label) ->
+                    FilterChip(
+                        selected = state.srcLang == code,
+                        onClick = { vm.setSrcLang(code) },
+                        shape = ControlShape,
+                        label = { Text(label, maxLines = 1, softWrap = false) },
+                    )
                 }
-                OutlinedTextField(
-                    value = state.allowText,
-                    onValueChange = vm::setAllowText,
-                    label = { Text("Aturan pluginAllow (opsional)") },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    maxLines = 4,
-                )
-                Button(
-                    onClick = { folderPicker.launch(null) },
+            }
+            OutlinedTextField(
+                value = state.allowText,
+                onValueChange = vm::setAllowText,
+                placeholder = { Text("Aturan pluginAllow (opsional)") },
+                shape = ControlShape,
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 4,
+            )
+            Button(
+                onClick = { folderPicker.launch(null) },
+                enabled = !state.busy,
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+            ) {
+                Text("Pilih Folder data / Data", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
                     enabled = !state.busy,
-                    modifier = Modifier.fillMaxWidth(),
+                    shape = ControlShape,
+                    contentPadding = CompactButtonPadding,
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                 ) {
-                    Text("Pilih Folder data / Data")
+                    Text("Impor ZIP", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
-                        enabled = !state.busy,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Impor ZIP")
-                    }
-                    OutlinedButton(
-                        onClick = { rgssPicker.launch(arrayOf("*/*")) },
-                        enabled = !state.busy,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Game.rgss3a")
-                    }
+                OutlinedButton(
+                    onClick = { rgssPicker.launch(arrayOf("*/*")) },
+                    enabled = !state.busy,
+                    shape = ControlShape,
+                    contentPadding = CompactButtonPadding,
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) {
+                    Text("Game.rgss3a", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
 
         // Project List
         if (state.projects.isNotEmpty()) {
-            Text("Daftar Proyek", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "Daftar Proyek",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.padding(top = 4.dp),
+            )
             state.projects.forEach { proj ->
                 val isCurrent = state.activeDetail?.id == proj.id
                 val isRunningThis = runningPid == proj.id
@@ -209,46 +226,51 @@ fun ProyekScreen(
         // Active Diagnostics & Backup
         val activeDetail = state.activeDetail
         if (activeDetail != null) {
-            val detail = activeDetail
-            DiagnosticsCard(detail)
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Cadangan & Pemulihan (v1)", style = MaterialTheme.typography.titleMedium)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { backupSavePicker.launch("backup-${detail.id}.zip") },
-                            enabled = !state.busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Buat cadangan")
-                        }
-                        OutlinedButton(
-                            onClick = { restoreOpenPicker.launch(arrayOf("application/zip", "*/*")) },
-                            enabled = !state.busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Pulihkan")
-                        }
+            DiagnosticsCard(activeDetail)
+            SectionCard {
+                Text("Cadangan & Pemulihan (v1)", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { backupSavePicker.launch("backup-${activeDetail.id}.zip") },
+                        enabled = !state.busy,
+                        shape = ControlShape,
+                        contentPadding = CompactButtonPadding,
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                    ) {
+                        Text("Buat cadangan", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { restoreOpenPicker.launch(arrayOf("application/zip", "*/*")) },
+                        enabled = !state.busy,
+                        shape = ControlShape,
+                        contentPadding = CompactButtonPadding,
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                    ) {
+                        Text("Pulihkan", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         } else {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Belum ada proyek", style = MaterialTheme.typography.titleMedium)
-                    Text("Impor folder game MV/MZ/VX Ace, file ZIP, Game.rgss3a, atau pulihkan cadangan.")
-                    OutlinedButton(
-                        onClick = { restoreOpenPicker.launch(arrayOf("application/zip", "*/*")) },
-                        enabled = !state.busy,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Pulihkan cadangan (.zip)")
-                    }
+            SectionCard {
+                Text("Belum ada proyek", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+                Text(
+                    "Impor folder game MV/MZ/VX Ace, file ZIP, Game.rgss3a, atau pulihkan cadangan.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { restoreOpenPicker.launch(arrayOf("application/zip", "*/*")) },
+                    enabled = !state.busy,
+                    shape = ControlShape,
+                    contentPadding = CompactButtonPadding,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                ) {
+                    Text("Pulihkan cadangan (.zip)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
     }
 }
 
@@ -263,31 +285,51 @@ private fun ProjectRowCard(
 ) {
     val total = proj.total.toLong().coerceAtLeast(1L)
     val done = proj.done.toLong()
-    Card(
+    val border = if (isCurrent) {
+        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+    } else {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    }
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = !switchBlocked, onClick = onSelect),
-        border = if (isCurrent) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+        shape = CardShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = border,
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("${proj.id} (${proj.engine})", style = MaterialTheme.typography.titleSmall)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "${proj.id}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${proj.engine} · ${proj.src} ke ${proj.tgt}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (isCurrent) {
-                    AssistChip(onClick = {}, label = { Text("Aktif") })
+                    StatusBadge(text = "Aktif", color = MaterialTheme.colorScheme.primary)
                 }
             }
-            Text(
-                "${proj.src} → ${proj.tgt} · Selesai $done/${proj.total} · Error ${proj.error} · Dilewati ${proj.skipped}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             LinearProgressIndicator(
                 progress = { (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
                 modifier = Modifier.fillMaxWidth(),
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            )
+            Text(
+                "Selesai ${formatCount(done)}/${formatCount(proj.total)} · Error ${formatCount(proj.error)} · Dilewati ${formatCount(proj.skipped)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -301,8 +343,12 @@ private fun ProjectRowCard(
                         color = MaterialTheme.colorScheme.error,
                     )
                 } else {
-                    TextButton(onClick = onSelect, enabled = !isCurrent) {
-                        Text(if (isCurrent) "Dipilih" else "Pilih")
+                    TextButton(
+                        onClick = onSelect,
+                        enabled = !isCurrent,
+                        shape = ControlShape,
+                    ) {
+                        Text(if (isCurrent) "Dipilih" else "Pilih", maxLines = 1, softWrap = false)
                     }
                 }
                 TwoTapConfirmButton(
@@ -321,29 +367,59 @@ private fun ProjectRowCard(
 
 @Composable
 private fun DiagnosticsCard(detail: FfiProjectDetail) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Diagnostik Proyek Aktif (${detail.engine})", style = MaterialTheme.typography.titleMedium)
-            Text("ID: ${detail.id} · File: ${detail.files} · Total teks: ${detail.total} · Kunci dilewati: ${detail.keySkipped}")
-            if (detail.msgPlugins.isNotEmpty()) {
-                Text("Plugin message: ${detail.msgPlugins.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+    SectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Diagnostik Proyek Aktif",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            )
+            StatusBadge(text = detail.engine, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("File", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(formatCount(detail.files), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             }
-            if (detail.paramNote.isNotBlank()) {
-                Text(detail.paramNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Total teks", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(formatCount(detail.total), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             }
-            if (detail.broken.isNotEmpty()) {
-                Text("File rusak (${detail.broken.size}): ${detail.broken.take(5).joinToString(", ")}", color = MaterialTheme.colorScheme.error)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Dilewati", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(formatCount(detail.keySkipped), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             }
-            detail.scriptsDiag?.let { sd ->
-                if (sd.hits > 0u) {
-                    Text("Scripts.rvdata2: ${sd.hits} kandidat teks di ${sd.found.size} skrip (dari ${sd.total} total)", style = MaterialTheme.typography.bodySmall)
-                }
+        }
+        if (detail.msgPlugins.isNotEmpty()) {
+            Text("Plugin message: ${detail.msgPlugins.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+        }
+        if (detail.paramNote.isNotBlank()) {
+            Text(detail.paramNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (detail.broken.isNotEmpty()) {
+            Text(
+                "File rusak (${detail.broken.size}): ${detail.broken.take(5).joinToString(", ")}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        detail.scriptsDiag?.let { sd ->
+            if (sd.hits > 0u) {
+                Text(
+                    "Scripts.rvdata2: ${formatCount(sd.hits)} kandidat teks di ${sd.found.size} skrip (dari ${formatCount(sd.total)} total)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            if (detail.gaps.isNotEmpty()) {
-                Text("Bagian belum tercakup:", style = MaterialTheme.typography.labelMedium)
-                detail.gaps.take(4).forEach { g ->
-                    Text("• ${g.kind}: ${g.count}x", style = MaterialTheme.typography.bodySmall)
-                }
+        }
+        if (detail.gaps.isNotEmpty()) {
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+            Text("Bagian belum tercakup", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            detail.gaps.take(4).forEach { g ->
+                KeyValueRow(label = g.kind, value = "${formatCount(g.count)}x")
             }
         }
     }

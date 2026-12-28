@@ -1,6 +1,7 @@
 package id.rpgtl.app.ui.common
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -14,7 +15,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import id.rpgtl.app.ui.theme.ControlShape
 import kotlinx.coroutines.delay
 
 /**
@@ -94,15 +97,26 @@ fun TwoTapConfirmButton(
         OutlinedButton(
             onClick = handleClick,
             enabled = enabled,
-            modifier = modifier,
-            border = if (destructive) BorderStroke(1.dp, MaterialTheme.colorScheme.error) else ButtonDefaults.outlinedButtonBorder(enabled),
+            shape = ControlShape,
+            contentPadding = CompactButtonPadding,
+            modifier = modifier.heightIn(min = 44.dp),
+            border = if (destructive) {
+                BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
+            } else {
+                ButtonDefaults.outlinedButtonBorder(enabled)
+            },
             colors = if (destructive) {
                 ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
             } else {
                 ButtonDefaults.outlinedButtonColors()
             },
         ) {
-            Text(activeText)
+            Text(
+                text = activeText,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     } else {
         val colors = when {
@@ -123,10 +137,17 @@ fun TwoTapConfirmButton(
         Button(
             onClick = handleClick,
             enabled = enabled,
-            modifier = modifier,
+            shape = ControlShape,
+            contentPadding = CompactButtonPadding,
+            modifier = modifier.heightIn(min = 44.dp),
             colors = colors,
         ) {
-            Text(activeText)
+            Text(
+                text = activeText,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

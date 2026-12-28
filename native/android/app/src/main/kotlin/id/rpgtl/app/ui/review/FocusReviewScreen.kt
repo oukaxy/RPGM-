@@ -1,24 +1,26 @@
 package id.rpgtl.app.ui.review
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,8 +36,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import id.rpgtl.app.ui.common.CompactButtonPadding
+import id.rpgtl.app.ui.common.NoticeBanner
+import id.rpgtl.app.ui.common.SectionCard
+import id.rpgtl.app.ui.common.StatusBadge
 import id.rpgtl.app.ui.common.TwoTapConfirmButton
+import id.rpgtl.app.ui.common.formatCount
+import id.rpgtl.app.ui.theme.BadgeShape
+import id.rpgtl.app.ui.theme.ControlShape
+import id.rpgtl.app.ui.theme.statusEdgeColor
 import uniffi.rpgtl_core.FfiNeighborDirection
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -71,7 +83,7 @@ fun FocusReviewScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
@@ -79,50 +91,72 @@ fun FocusReviewScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = { vm.flushDirtyAndBack(onBack) }) {
-                Text("← Kembali")
+            OutlinedButton(
+                onClick = { vm.flushDirtyAndBack(onBack) },
+                shape = ControlShape,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 40.dp),
+            ) {
+                Text("Kembali", maxLines = 1, softWrap = false)
             }
-            Text("Fokus Review #$entryId", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Fokus Review #$entryId",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            )
             Spacer(modifier = Modifier.height(1.dp))
         }
 
         if (state.focusBusy) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            )
         }
-        state.focusError?.let { err ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(err, modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onErrorContainer)
-            }
-        }
-        state.focusMessage?.let { msg ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                Text(msg, modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onPrimaryContainer)
-            }
-        }
+        state.focusError?.let { NoticeBanner(it, isError = true) }
+        state.focusMessage?.let { NoticeBanner(it, isError = false) }
 
         val detail = state.focusDetail ?: return@Column
 
         // Original & meta card
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        SectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    "${detail.category} · ${detail.file} · status: ${detail.status}",
+                    "${detail.category} · ${detail.file}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
                 )
-                if (detail.speaker.isNotBlank()) {
-                    Text("Pembicara: ${detail.speaker}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                }
-                Text("Teks asli:", style = MaterialTheme.typography.labelMedium)
-                Text(detail.original, style = MaterialTheme.typography.bodyLarge)
-                if (detail.error.isNotBlank()) {
-                    Text(detail.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (detail.longLine) AssistChip(onClick = {}, label = { Text("baris panjang") })
-                    if (detail.codeDiff) AssistChip(onClick = {}, label = { Text("kode berubah") })
+                StatusBadge(text = detail.status, color = statusEdgeColor(detail.status))
+            }
+            if (detail.speaker.isNotBlank()) {
+                Text(
+                    "Pembicara: ${detail.speaker}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text("Teks asli", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(detail.original, style = MaterialTheme.typography.bodyLarge)
+            if (detail.error.isNotBlank()) {
+                Text(detail.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            val hasBadges = detail.longLine || detail.codeDiff || detail.cutRisk != null
+            if (hasBadges) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (detail.longLine) StatusBadge(text = "baris panjang", color = MaterialTheme.colorScheme.tertiary)
+                    if (detail.codeDiff) StatusBadge(text = "kode berubah", color = MaterialTheme.colorScheme.error)
                     detail.cutRisk?.let { cr ->
-                        AssistChip(onClick = { cutRiskTip = cr }, label = { Text("Mungkin terpotong") })
+                        Box(
+                            modifier = Modifier
+                                .clip(BadgeShape)
+                                .clickable { cutRiskTip = cr },
+                        ) {
+                            StatusBadge(text = "Mungkin terpotong", color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
             }
@@ -133,36 +167,31 @@ fun FocusReviewScreen(
             value = state.focusDraft,
             onValueChange = vm::updateFocusDraft,
             label = { Text("Terjemahan") },
+            shape = ControlShape,
             modifier = Modifier.fillMaxWidth(),
             minLines = 4,
             maxLines = 10,
         )
 
-        // Flags
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = state.focusReviewed, onCheckedChange = vm::setFocusReviewed)
-                    Text("Sudah dicek")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = state.focusCheckLater, onCheckedChange = vm::setFocusCheckLater)
-                    Text("Cek nanti")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = state.focusSkipped, onCheckedChange = vm::setFocusSkipped)
-                    Text("Jangan diterjemahkan (lewati)")
-                }
-            }
+        // Flags (full row clickable)
+        SectionCard(
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            FlagCheckRow("Sudah dicek", state.focusReviewed, vm::setFocusReviewed)
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            FlagCheckRow("Cek nanti", state.focusCheckLater, vm::setFocusCheckLater)
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            FlagCheckRow("Jangan diterjemahkan (lewati)", state.focusSkipped, vm::setFocusSkipped)
         }
 
         // Apply to same original
         state.focusSameCount?.let { same ->
             if (same.count > 0uL) {
-                val warn = if (same.editedCount > 0uL) " (${same.editedCount} diedit manual)" else ""
+                val warn = if (same.editedCount > 0uL) " (${formatCount(same.editedCount)} manual)" else ""
                 TwoTapConfirmButton(
-                    label = "Terapkan ke ${same.count} teks lain yang sama$warn",
-                    confirmLabel = "Yakin terapkan ke ${same.count} entri?",
+                    label = "Terapkan ke ${formatCount(same.count)} teks sama$warn",
+                    confirmLabel = "Yakin terapkan (${formatCount(same.count)})?",
                     outlined = true,
                     onConfirm = vm::applyToSameOriginal,
                     modifier = Modifier.fillMaxWidth(),
@@ -175,89 +204,107 @@ fun FocusReviewScreen(
             Button(
                 onClick = { vm.saveFocusEdit() },
                 enabled = !state.focusBusy,
-                modifier = Modifier.weight(1f),
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
             ) {
-                Text("Simpan")
+                Text("Simpan", maxLines = 1, softWrap = false)
             }
             OutlinedButton(
                 onClick = vm::retranslateFocusEntry,
                 enabled = !state.focusBusy,
-                modifier = Modifier.weight(1f),
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
             ) {
-                Text("Terjemah ulang")
+                Text("Terjemah ulang", maxLines = 1, softWrap = false)
             }
         }
 
-        // Prev / Next / Next Error (auto-save dirty changes)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Prev / Next / Next Error
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { vm.navigateNeighbor(FfiNeighborDirection.PREV, onNavigateEntry) },
                 enabled = !state.focusBusy,
-                modifier = Modifier.weight(1f),
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
             ) {
-                Text("Sebelumnya")
+                Text("Sebelumnya", maxLines = 1, softWrap = false)
             }
             OutlinedButton(
                 onClick = { vm.navigateNeighbor(FfiNeighborDirection.NEXT, onNavigateEntry) },
                 enabled = !state.focusBusy,
-                modifier = Modifier.weight(1f),
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
             ) {
-                Text("Berikutnya")
+                Text("Berikutnya", maxLines = 1, softWrap = false)
             }
         }
         OutlinedButton(
             onClick = { vm.navigateNeighbor(FfiNeighborDirection.NEXT_ERROR, onNavigateEntry) },
             enabled = !state.focusBusy,
-            modifier = Modifier.fillMaxWidth(),
+            shape = ControlShape,
+            contentPadding = CompactButtonPadding,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
         ) {
-            Text("Error berikutnya")
+            Text("Error berikutnya", maxLines = 1, softWrap = false)
         }
 
         // Collapsible context
         if (detail.contextBefore.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = { showContext = !showContext }) {
-                        Text(if (showContext) "Sembunyikan konteks (${detail.contextBefore.size})" else "Tampilkan konteks (${detail.contextBefore.size})")
-                    }
-                    if (showContext) {
-                        detail.contextBefore.forEach { ctx ->
-                            Text(ctx.original, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (ctx.translation.isNotBlank()) {
-                                Text("→ ${ctx.translation}", style = MaterialTheme.typography.bodySmall)
-                            }
+            SectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    onClick = { showContext = !showContext },
+                    shape = ControlShape,
+                ) {
+                    Text(
+                        if (showContext) "Sembunyikan konteks (${detail.contextBefore.size})"
+                        else "Tampilkan konteks (${detail.contextBefore.size})",
+                    )
+                }
+                if (showContext) {
+                    detail.contextBefore.forEachIndexed { idx, ctx ->
+                        if (idx > 0) {
+                            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                        }
+                        Text(ctx.original, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (ctx.translation.isNotBlank()) {
+                            Text(ctx.translation, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
         }
 
-        // Help card: glossary hits + similar translations
+        // Help card
         if (detail.glossaryHits.isNotEmpty() || detail.similarRefs.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Bantuan", style = MaterialTheme.typography.titleSmall)
-                    if (detail.glossaryHits.isNotEmpty()) {
-                        Text("Glosarium cocok:", style = MaterialTheme.typography.labelMedium)
-                        detail.glossaryHits.forEach { g ->
-                            Text("• ${g.src} = ${g.dst}", style = MaterialTheme.typography.bodySmall)
-                        }
+            SectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Bantuan", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
+                if (detail.glossaryHits.isNotEmpty()) {
+                    Text("Glosarium cocok", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    detail.glossaryHits.forEach { g ->
+                        Text("• ${g.src} = ${g.dst}", style = MaterialTheme.typography.bodySmall)
                     }
-                    if (detail.similarRefs.isNotEmpty()) {
-                        Text("Terjemahan serupa:", style = MaterialTheme.typography.labelMedium)
-                        detail.similarRefs.forEach { sim ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(sim.original, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text(sim.translation, style = MaterialTheme.typography.bodySmall)
-                                }
-                                TextButton(onClick = { vm.updateFocusDraft(sim.translation) }) {
-                                    Text("Pakai")
-                                }
+                }
+                if (detail.similarRefs.isNotEmpty()) {
+                    Text("Terjemahan serupa", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    detail.similarRefs.forEachIndexed { idx, sim ->
+                        if (idx > 0) {
+                            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(sim.original, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(sim.translation, style = MaterialTheme.typography.bodySmall)
+                            }
+                            TextButton(onClick = { vm.updateFocusDraft(sim.translation) }, shape = ControlShape) {
+                                Text("Pakai", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -265,6 +312,25 @@ fun FocusReviewScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun FlagCheckRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        Text(label, style = MaterialTheme.typography.bodyMedium)
     }
 }
