@@ -4,12 +4,14 @@ pub mod diff_guard;
 pub mod error;
 pub mod extract;
 pub mod glossary;
+pub mod llm;
 pub mod marshal;
 pub mod patch;
 pub mod plugins;
 pub mod rgss3a;
 pub mod storage;
 pub mod text;
+pub mod translate;
 pub mod vocab;
 pub mod zip_io;
 
