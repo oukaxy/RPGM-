@@ -516,7 +516,7 @@ pub fn is_translatable(s: &str, src: &str) -> bool {
     if src == "auto" {
         return matches!(detect_lang(t), Some("ja" | "en"));
     }
-    !t.is_empty() && (src != "ja" || is_ja(t))
+    !t.is_empty() && (!(src == "ja" || src == "zh") || is_ja(t))
 }
 
 pub fn key_only(s: &str) -> bool {
@@ -539,7 +539,7 @@ pub fn key_only(s: &str) -> bool {
 
 fn kanji_digit(c: char) -> Option<i64> {
     Some(match c {
-        '一' => 1, '二' => 2, '三' => 3, '四' => 4, '五' => 5,
+        '一' => 1, '二' => 2, '两' => 2, '兩' => 2, '三' => 3, '四' => 4, '五' => 5,
         '六' => 6, '七' => 7, '八' => 8, '九' => 9,
         _ => return None,
     })
@@ -584,9 +584,30 @@ fn num_unit_mult(unit: &str) -> f64 {
     }
 }
 
+fn replace_kanji_with_re(input: &str, re: &FancyRegex) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0;
+    while let Ok(Some(cap)) = re.captures_from_pos(input, last) {
+        let m = cap.get(0).unwrap();
+        out.push_str(&input[last..m.start()]);
+        if let Some(v) = kanji_num(m.as_str()) {
+            out.push_str(&v.to_string());
+        } else {
+            out.push_str(m.as_str());
+        }
+        last = m.end();
+        if last >= input.len() {
+            break;
+        }
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
 fn num_vals(x: &str, kanji: bool) -> Vec<String> {
     static TOK: OnceLock<Regex> = OnceLock::new();
     static KANJI_UNIT: OnceLock<FancyRegex> = OnceLock::new();
+    static KANJI_CTR: OnceLock<FancyRegex> = OnceLock::new();
     static THOUS: OnceLock<FancyRegex> = OnceLock::new();
     static DEC_COMMA: OnceLock<FancyRegex> = OnceLock::new();
     static MAN_COMB: OnceLock<FancyRegex> = OnceLock::new();
@@ -595,25 +616,17 @@ fn num_vals(x: &str, kanji: bool) -> Vec<String> {
     let mut t0 = TOK.get_or_init(|| Regex::new(r"⟦\d+⟧").unwrap()).replace_all(x, " ").into_owned();
     t0 = replace_esc(&t0, " ");
     if kanji {
-        let re = KANJI_UNIT
-            .get_or_init(|| FancyRegex::new(r"([一二三四五六七八九十]{1,3})(?=万|萬|億|千|百|割)").unwrap());
-        let mut out = String::with_capacity(t0.len());
-        let mut last = 0;
-        while let Ok(Some(cap)) = re.captures_from_pos(&t0, last) {
-            let m = cap.get(0).unwrap();
-            out.push_str(&t0[last..m.start()]);
-            if let Some(v) = kanji_num(m.as_str()) {
-                out.push_str(&v.to_string());
-            } else {
-                out.push_str(m.as_str());
-            }
-            last = m.end();
-            if last >= t0.len() {
-                break;
-            }
-        }
-        out.push_str(&t0[last..]);
-        t0 = out;
+        let re_unit = KANJI_UNIT.get_or_init(|| {
+            FancyRegex::new(r"([一二两兩三四五六七八九十]{1,3})(?=万|萬|億|千|百|割)").unwrap()
+        });
+        t0 = replace_kanji_with_re(&t0, re_unit);
+        let re_ctr = KANJI_CTR.get_or_init(|| {
+            FancyRegex::new(
+                r"([一二两兩三四五六七八九十]{1,3})(?=件|个|個|回|次|ターン|倍|人|名|枚|本|匹|体|秒|分|時|时|日|天|年|月|週|周|種|种|段|層|层|階|阶|番|つ|度|章|話|话|撃|击|発|发|羽|頭|头|隻|只|台|組|组|套|点|點|級|级|星|%|％)|[两兩]",
+            )
+            .unwrap()
+        });
+        t0 = replace_kanji_with_re(&t0, re_ctr);
     }
 
     let fullwidth_norm: String = t0

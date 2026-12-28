@@ -330,3 +330,88 @@ fn bulk_replace_literal_dollar_and_game_zip_rejects_zip_slip() {
     let res = sess2.add_zip_file(std::fs::File::open(&slip_zip).unwrap());
     assert!(matches!(res, Err(RpgtlError::Zip(_))));
 }
+
+#[test]
+fn preview_dedup_scales_latin_tokens_and_where_pushdown_matches_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("rpgtl.db"), &dir.path().join("cache")).unwrap();
+
+    // 100 identical Latin entries (100 chars each = 10,000 raw chars, but 1 unique string)
+    let long_en = "Hello adventurer, please bring me ten healing herbs from the northern forest before sunset tonight.";
+    assert!(long_en.len() >= 95);
+    let mut list = vec![];
+    for i in 0..100 {
+        list.push(json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }));
+        list.push(json!({ "code": 401, "indent": 0, "parameters": [long_en] }));
+        if i == 0 {
+            // unique entry to verify reviewed/unchecked/category pushdown
+            list.push(json!({ "code": 101, "indent": 0, "parameters": ["", 0, 0, 2] }));
+            list.push(json!({ "code": 401, "indent": 0, "parameters": ["Welcome back hero to the quiet village square today."] }));
+        }
+    }
+    list.push(json!({ "code": 0, "indent": 0, "parameters": [] }));
+    let map_json = json!({ "displayName": "Town Square", "events": [null, { "pages": [{ "list": list }] }] });
+
+    let mut sess = st.begin_import("en", "");
+    sess.add_file_bytes("data/Map001.json", map_json.to_string().as_bytes()).unwrap();
+    let proj = sess.finish().unwrap();
+
+    let f_dialog = EntryFilter {
+        project_id: proj.id.clone(),
+        category: Some("dialog".to_string()),
+        ..Default::default()
+    };
+    let prev = st.preview_filtered_action(&f_dialog, None).unwrap();
+    assert_eq!(prev.total, 101);
+    // Deduplicated (2 unique strings ~150 chars * 0.3 = 45 body + 30 item overhead + 400 prompt < 1000 tokens, NOT 10,000+)
+    assert!(
+        prev.est_tokens_in < 1000,
+        "expected deduplicated scaled tokens_in < 1000, got {}",
+        prev.est_tokens_in
+    );
+    assert!(
+        prev.est_tokens_out < 200,
+        "expected deduplicated scaled tokens_out < 200, got {}",
+        prev.est_tokens_out
+    );
+
+    // Status pushdown: done/edited/unchecked/check_later/error
+    let dialogs = st.query_entries_page(&f_dialog, 0, None).unwrap().items;
+    st.set_entry_translation_status(dialogs[0].id, "Terjemahan A", "done", "", false).unwrap();
+    st.set_entry_translation_status(dialogs[1].id, "Terjemahan B", "done", "", true).unwrap();
+    st.set_entry_flags(&proj.id, dialogs[2].id, None, Some(true), None).unwrap();
+    st.set_entry_translation_status(dialogs[3].id, "Draf gagal", "error", "Angka berbeda", false).unwrap();
+
+    let f_uncheck = EntryFilter {
+        status: Some("unchecked".to_string()),
+        ..f_dialog.clone()
+    };
+    assert_eq!(st.query_entries_page(&f_uncheck, 0, None).unwrap().total, 1);
+    assert_eq!(st.collect_filtered_ids(&f_uncheck, None).unwrap(), vec![dialogs[0].id]);
+
+    let f_later = EntryFilter {
+        status: Some("check_later".to_string()),
+        ..f_dialog.clone()
+    };
+    assert_eq!(st.collect_filtered_ids(&f_later, None).unwrap(), vec![dialogs[2].id]);
+
+    // Neighbor across full list with pushdown fast path
+    assert_eq!(
+        st.get_neighbor_entry_id(&f_dialog, dialogs[0].id, NeighborDirection::NextError, None).unwrap(),
+        Some(dialogs[3].id)
+    );
+    assert_eq!(
+        st.get_neighbor_entry_id(&f_dialog, dialogs[1].id, NeighborDirection::Prev, None).unwrap(),
+        Some(dialogs[0].id)
+    );
+    // Current id outside filtered set returns None for Prev/Next
+    let f_err = EntryFilter {
+        status: Some("error".to_string()),
+        ..f_dialog.clone()
+    };
+    assert_eq!(
+        st.get_neighbor_entry_id(&f_err, dialogs[0].id, NeighborDirection::Next, None).unwrap(),
+        None
+    );
+}
+

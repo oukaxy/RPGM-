@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -691,6 +692,33 @@ impl Storage {
         }
     }
 
+    fn build_entry_where(filter: &EntryFilter) -> (String, Vec<SqlValue>) {
+        let mut clauses = vec!["project_id = ?"];
+        let mut args = vec![SqlValue::Text(filter.project_id.clone())];
+        if let Some(st) = filter.status.as_deref() {
+            match st {
+                "all" | "" => {}
+                "unchecked" => {
+                    clauses.push("status IN ('done','edited') AND reviewed = 0");
+                }
+                "check_later" => {
+                    clauses.push("check_later = 1");
+                }
+                other => {
+                    clauses.push("status = ?");
+                    args.push(SqlValue::Text(other.to_string()));
+                }
+            }
+        }
+        if let Some(cat) = filter.category.as_deref() {
+            if !cat.is_empty() && cat != "all" {
+                clauses.push("category = ?");
+                args.push(SqlValue::Text(cat.to_string()));
+            }
+        }
+        (clauses.join(" AND "), args)
+    }
+
     pub fn query_entries_page(
         &self,
         filter: &EntryFilter,
@@ -702,13 +730,68 @@ impl Storage {
         let pcfg = self.load_project_config(&filter.project_id)?;
         let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
         let skip = (page as u64) * (PAGE_SIZE as u64);
+        let (where_sql, args) = Self::build_entry_where(filter);
+        let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
 
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        if simple_sql {
+            let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {where_sql}");
+            let total = conn.query_row(&count_sql, params_from_iter(args.iter()), |r| {
+                r.get::<_, i64>(0)
+            })? as u64;
+            let page_sql = format!(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE {where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"
+            );
+            let mut page_args = args;
+            page_args.push(SqlValue::Integer(PAGE_SIZE as i64));
+            page_args.push(SqlValue::Integer(skip as i64));
+            let mut stmt = conn.prepare(&page_sql)?;
+            let mut rows = stmt.query(params_from_iter(page_args.iter()))?;
+            let mut items = Vec::with_capacity(PAGE_SIZE as usize);
+            while let Some(row) = rows.next()? {
+                let e = row_to_entry(row)?;
+                let cr = cut_risk(
+                    &e.kind(),
+                    &e.category,
+                    &e.path(),
+                    e.has_face(),
+                    &e.original,
+                    &e.translation,
+                    &e.status,
+                    &ecfg,
+                    measurer,
+                );
+                items.push(EntrySummary {
+                    id: e.id,
+                    file: e.file.clone(),
+                    category: e.category.clone(),
+                    status: e.status.clone(),
+                    code_diff: code_diff(&e.original, &e.translation, &e.status),
+                    long_line: !e.translation.is_empty() && has_long_line(&e.translation),
+                    cut_risk: cr,
+                    original: e.original,
+                    translation: e.translation,
+                    speaker: e.speaker,
+                    error: e.error,
+                    reviewed: e.reviewed,
+                    check_later: e.check_later,
+                });
+            }
+            return Ok(EntryPage {
+                items,
+                total,
+                page,
+                page_size: PAGE_SIZE,
+            });
+        }
+
+        let sql = format!(
             "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 ORDER BY id ASC",
-        )?;
-        let mut rows = stmt.query(params![filter.project_id])?;
+             FROM entries WHERE {where_sql} ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args.iter()))?;
         let mut total = 0u64;
         let mut items = Vec::with_capacity(PAGE_SIZE as usize);
         while let Some(row) = rows.next()? {
@@ -759,15 +842,30 @@ impl Storage {
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<Vec<i64>, RpgtlError> {
         let matcher = Self::build_search_matcher(filter)?;
+        let (where_sql, args) = Self::build_entry_where(filter);
+        let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
+        if simple_sql {
+            let conn = self.conn.lock().unwrap();
+            let sql = format!("SELECT id FROM entries WHERE {where_sql} ORDER BY id ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(args.iter()))?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(row.get(0)?);
+            }
+            return Ok(ids);
+        }
+
         let meta = self.get_project(&filter.project_id)?;
         let pcfg = self.load_project_config(&filter.project_id)?;
         let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 ORDER BY id ASC",
-        )?;
-        let mut rows = stmt.query(params![filter.project_id])?;
+             FROM entries WHERE {where_sql} ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args.iter()))?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
             let e = row_to_entry(row)?;
@@ -786,15 +884,48 @@ impl Storage {
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<Option<i64>, RpgtlError> {
         let matcher = Self::build_search_matcher(filter)?;
+        let (where_sql, args) = Self::build_entry_where(filter);
+        let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
+        if simple_sql {
+            let conn = self.conn.lock().unwrap();
+            let exists_sql = format!("SELECT 1 FROM entries WHERE {where_sql} AND id = ? LIMIT 1");
+            let mut exists_args = args.clone();
+            exists_args.push(SqlValue::Integer(current_entry_id));
+            let exists: Option<i64> = conn
+                .query_row(&exists_sql, params_from_iter(exists_args.iter()), |r| r.get(0))
+                .optional()?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+            let neighbor_sql = match dir {
+                NeighborDirection::Prev => {
+                    format!("SELECT id FROM entries WHERE {where_sql} AND id < ? ORDER BY id DESC LIMIT 1")
+                }
+                NeighborDirection::Next => {
+                    format!("SELECT id FROM entries WHERE {where_sql} AND id > ? ORDER BY id ASC LIMIT 1")
+                }
+                NeighborDirection::NextError => {
+                    format!("SELECT id FROM entries WHERE {where_sql} AND id > ? AND status = 'error' ORDER BY id ASC LIMIT 1")
+                }
+            };
+            let mut q_args = args;
+            q_args.push(SqlValue::Integer(current_entry_id));
+            let hit = conn
+                .query_row(&neighbor_sql, params_from_iter(q_args.iter()), |r| r.get(0))
+                .optional()?;
+            return Ok(hit);
+        }
+
         let meta = self.get_project(&filter.project_id)?;
         let pcfg = self.load_project_config(&filter.project_id)?;
         let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 ORDER BY id ASC",
-        )?;
-        let mut rows = stmt.query(params![filter.project_id])?;
+             FROM entries WHERE {where_sql} ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args.iter()))?;
         let mut prev_id = None;
         let mut seen_current = false;
         while let Some(row) = rows.next()? {
@@ -838,16 +969,21 @@ impl Storage {
         let matcher = Self::build_search_matcher(filter)?;
         let meta = self.get_project(&filter.project_id)?;
         let pcfg = self.load_project_config(&filter.project_id)?;
+        let gcfg = self.load_global_config().unwrap_or_default();
         let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let (where_sql, args) = Self::build_entry_where(filter);
+        let sql = format!(
             "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 ORDER BY id ASC",
-        )?;
-        let mut rows = stmt.query(params![filter.project_id])?;
+             FROM entries WHERE {where_sql} ORDER BY id ASC"
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args.iter()))?;
+        let mut seen: HashSet<String> = HashSet::new();
         let mut total = 0u64;
         let mut edited = 0u64;
-        let mut chars = 0u64;
+        let mut chars = 0usize;
+        let mut ja = 0usize;
         while let Some(row) = rows.next()? {
             let e = row_to_entry(row)?;
             if Self::entry_matches(&e, filter, matcher.as_ref(), &meta.tgt, &ecfg, measurer) {
@@ -855,14 +991,47 @@ impl Storage {
                 if e.status == "edited" {
                     edited += 1;
                 }
-                chars += mask_text(&e.original).text.chars().count() as u64;
+                if seen.insert(e.original.clone()) {
+                    let n = mask_text(&e.original).text.chars().count();
+                    chars += n;
+                    if meta.src == "ja"
+                        || meta.src == "zh"
+                        || ((meta.src == "auto" || meta.src == "all") && e.source() == "ja")
+                    {
+                        ja += n;
+                    }
+                }
             }
         }
+        let items = seen.len();
+        let (est_tokens_in, est_tokens_out) = if items == 0 {
+            (0, 0)
+        } else {
+            let batch_size = if gcfg.auto {
+                15usize
+            } else {
+                gcfg.batch_size.max(1) as usize
+            };
+            let max_chars = if gcfg.auto {
+                2500usize
+            } else {
+                gcfg.max_chars.max(200) as usize
+            };
+            let batches = ((items + batch_size - 1) / batch_size)
+                .max((chars + max_chars - 1) / max_chars);
+            let body = ja as f64 + (chars - ja) as f64 * 0.3;
+            let in_tok = (body
+                + items as f64 * 15.0
+                + batches as f64 * (400.0 + (pcfg.style.chars().count() as f64 / 3.5).ceil()))
+            .round() as u64;
+            let out_tok = (ja as f64 + (chars - ja) as f64 * 0.36 + items as f64 * 5.0).round() as u64;
+            (in_tok, out_tok)
+        };
         Ok(FilterActionPreview {
             total,
             edited_count: edited,
-            est_tokens_in: chars + total * 15 + 400,
-            est_tokens_out: chars + total * 5,
+            est_tokens_in,
+            est_tokens_out,
         })
     }
 

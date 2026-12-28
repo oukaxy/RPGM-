@@ -170,7 +170,7 @@ pub fn estimate_cost(
         if seen.insert(e.original.as_str()) {
             let n = mask_text(&e.original).text.chars().count();
             chars += n;
-            if src == "ja" || ((src == "auto" || src == "all") && e.source() == "ja") {
+            if src == "ja" || src == "zh" || ((src == "auto" || src == "all") && e.source() == "ja") {
                 ja += n;
             }
         }
@@ -317,6 +317,7 @@ struct SharedGate {
 struct BatchOut {
     ok: HashMap<i64, String>,
     fail: HashMap<i64, String>,
+    drafts: HashMap<i64, String>,
 }
 
 fn translate_batch<'a>(
@@ -333,6 +334,7 @@ fn translate_batch<'a>(
     budget: Arc<Mutex<i32>>,
     keep: Arc<Mutex<HashMap<i64, String>>>,
     why: Arc<Mutex<HashMap<i64, String>>>,
+    drafts: Arc<Mutex<HashMap<i64, String>>>,
 ) -> Pin<Box<dyn Future<Output = Result<BatchOut, LlmErrDetail>> + Send + 'a>> {
     Box::pin(async move {
         if cancel.is_cancelled() {
@@ -432,11 +434,11 @@ fn translate_batch<'a>(
                         translate_batch(
                             left, client.clone(), gcfg.clone(), api_key.clone(), src.clone(), tgt.clone(),
                             style.clone(), gate.clone(), auto, cancel.clone(),
-                            budget.clone(), keep.clone(), why.clone()
+                            budget.clone(), keep.clone(), why.clone(), drafts.clone()
                         ),
                         translate_batch(
                             right, client, gcfg, api_key, src, tgt,
-                            style, gate, auto, cancel, budget, keep, why
+                            style, gate, auto, cancel, budget, keep, why, drafts
                         )
                     );
                     let ra = ra?;
@@ -445,7 +447,9 @@ fn translate_batch<'a>(
                     ok.extend(rb.ok);
                     let mut fail = ra.fail;
                     fail.extend(rb.fail);
-                    return Ok(BatchOut { ok, fail });
+                    let mut draft_out = ra.drafts;
+                    draft_out.extend(rb.drafts);
+                    return Ok(BatchOut { ok, fail, drafts: draft_out });
                 }
                 let mut fail = HashMap::new();
                 for u in units {
@@ -454,6 +458,7 @@ fn translate_batch<'a>(
                 return Ok(BatchOut {
                     ok: HashMap::new(),
                     fail,
+                    drafts: HashMap::new(),
                 });
             }
         };
@@ -463,6 +468,7 @@ fn translate_batch<'a>(
         let unit_map: HashMap<i64, &WorkUnit> = units.iter().map(|u| (u.id, u)).collect();
         let mut ok = HashMap::new();
         let mut fail = HashMap::new();
+        let mut draft_out = HashMap::new();
 
         for (id, raw_txt) in pairs {
             if ok.contains_key(&id) {
@@ -474,6 +480,9 @@ fn translate_batch<'a>(
             let txt = fix_kana(&raw_txt);
             if let Some(bad) = check_translation(&u.masked.text, &u.masked, &txt) {
                 why.lock().unwrap().insert(id, bad);
+                if !txt.trim().is_empty() {
+                    drafts.lock().unwrap().insert(id, txt);
+                }
             } else {
                 keep.lock().unwrap().entry(id).or_insert_with(|| txt.clone());
                 ok.insert(id, txt);
@@ -482,7 +491,7 @@ fn translate_batch<'a>(
 
         let missing: Vec<WorkUnit> = units.iter().filter(|u| !ok.contains_key(&u.id)).cloned().collect();
         if missing.is_empty() {
-            return Ok(BatchOut { ok, fail });
+            return Ok(BatchOut { ok, fail, drafts: draft_out });
         }
         if units.len() == 1 {
             let id = units[0].id;
@@ -492,8 +501,11 @@ fn translate_batch<'a>(
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| ui_msg::BAD_JSON.to_string());
+            if let Some(d) = drafts.lock().unwrap().get(&id).cloned() {
+                draft_out.insert(id, d);
+            }
             fail.insert(id, msg);
-            return Ok(BatchOut { ok, fail });
+            return Ok(BatchOut { ok, fail, drafts: draft_out });
         }
 
         let parts = if missing.len() < units.len() {
@@ -517,12 +529,14 @@ fn translate_batch<'a>(
                 budget.clone(),
                 keep.clone(),
                 why.clone(),
+                drafts.clone(),
             )
             .await?;
             ok.extend(sub.ok);
             fail.extend(sub.fail);
+            draft_out.extend(sub.drafts);
         }
-        Ok(BatchOut { ok, fail })
+        Ok(BatchOut { ok, fail, drafts: draft_out })
     })
 }
 
@@ -844,6 +858,7 @@ pub async fn run_translation(
             cur_futures.spawn(async move {
                 let keep = Arc::new(Mutex::new(HashMap::new()));
                 let why = Arc::new(Mutex::new(HashMap::new()));
+                let drafts = Arc::new(Mutex::new(HashMap::new()));
                 let budget = Arc::new(Mutex::new(12i32));
                 let res = translate_batch(
                     batch.clone(),
@@ -859,6 +874,7 @@ pub async fn run_translation(
                     budget,
                     keep.clone(),
                     why,
+                    drafts,
                 )
                 .await;
 
@@ -880,8 +896,24 @@ pub async fn run_translation(
                         let mut fail_n = 0u64;
                         for (id, msg) in out.fail {
                             if let Some(u) = ub.get(&id) {
+                                let draft_full = out.drafts.get(&id).and_then(|d| {
+                                    if d.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(unmask_full(d, &u.masked).1)
+                                    }
+                                });
                                 for e in &u.entries {
-                                    updates.push((e.id, e.translation.clone(), "error".to_string(), msg.clone(), false));
+                                    let tr = if let Some(ref df) = draft_full {
+                                        if e.status != "done" && e.status != "edited" {
+                                            df.clone()
+                                        } else {
+                                            e.translation.clone()
+                                        }
+                                    } else {
+                                        e.translation.clone()
+                                    };
+                                    updates.push((e.id, tr, "error".to_string(), msg.clone(), false));
                                     fail_n += 1;
                                 }
                             }
@@ -1136,6 +1168,7 @@ where
         }
         let keep = Arc::new(Mutex::new(HashMap::new()));
         let why = Arc::new(Mutex::new(HashMap::new()));
+        let drafts = Arc::new(Mutex::new(HashMap::new()));
         let budget = Arc::new(Mutex::new(12i32));
         match translate_batch(
             batch,
@@ -1151,6 +1184,7 @@ where
             budget,
             keep,
             why,
+            drafts,
         )
         .await
         {
@@ -1265,6 +1299,7 @@ pub async fn retranslate_entry(
         false,
         cancel,
         Arc::new(Mutex::new(12)),
+        Arc::new(Mutex::new(HashMap::new())),
         Arc::new(Mutex::new(HashMap::new())),
         Arc::new(Mutex::new(HashMap::new())),
     )

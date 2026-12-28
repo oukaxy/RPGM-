@@ -49,6 +49,7 @@ pub struct PromptUnit {
 pub fn lang_prompt_label(code: &str) -> &'static str {
     match code {
         "ja" => "Japanese",
+        "zh" => "Chinese (Simplified or Traditional)",
         "en" => "English",
         "id" => "Indonesian",
         "all" => "any language (each item may be Japanese, English, Indonesian, Korean, etc.; if an item is already entirely clean Indonesian, return it unchanged; if it mixes Indonesian with other languages or has typos, rewrite it as clean Indonesian)",

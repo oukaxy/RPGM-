@@ -168,3 +168,20 @@ fn translatable_key_only_num_diff_len_off_and_px_measurer() {
     let lim_fb = text::limit_for("block", "dialog", "[]", true, &px_cfg, None).unwrap();
     assert!(!lim_fb.px);
 }
+
+#[test]
+fn kanji_counter_numerals_and_zh_translatable() {
+    assert!(!text::num_diff(
+        "两件套效果：幸运+15\n三件套效果：幸运+25",
+        "Efek set 2 bagian: Keberuntungan +15\nEfek set 3 bagian: Keberuntungan +25"
+    ));
+    assert!(!text::num_diff("二回攻撃で100ダメージ", "2 serangan memberi 100 damage"));
+    assert!(!text::num_diff("兩百個物品+5", "200 item +5"));
+    assert!(text::num_diff(
+        "两件套效果：幸运+15",
+        "Efek set 2 bagian: Keberuntungan +16"
+    ));
+    assert!(text::is_translatable("两件套效果", "zh"));
+    assert!(!text::is_translatable("PluginKey_01", "zh"));
+}
+

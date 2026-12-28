@@ -922,6 +922,32 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
         }
     }
 
+    fn is_non_text_gap_code(code: i64) -> bool {
+        matches!(
+            code,
+            111..=113
+                | 115
+                | 117..=119
+                | 121..=129
+                | 201..=205
+                | 211..=214
+                | 216..=217
+                | 221..=225
+                | 230..=235
+                | 241..=246
+                | 249..=251
+                | 261
+                | 281..=285
+                | 301..=303
+                | 311..=319
+                | 321..=323
+                | 326
+                | 331..=340
+                | 351..=354
+                | 505
+        )
+    }
+
     fn walk(v: &Value, key: &str, cmd_code: Option<i64>, base: &str, covered: &HashSet<String>, groups: &mut HashMap<String, GapGroup>) {
         match v {
             Value::String(s) => {
@@ -956,7 +982,13 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
             }
             Value::Object(map) => {
                 let next_cmd = if is_cmd(v) {
-                    map.get("code").and_then(Value::as_i64)
+                    let c = map.get("code").and_then(Value::as_i64);
+                    if let Some(code) = c {
+                        if is_non_text_gap_code(code) {
+                            return;
+                        }
+                    }
+                    c
                 } else {
                     cmd_code
                 };

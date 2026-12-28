@@ -122,3 +122,38 @@ fn double_quoted_read_multi_and_case_insensitive_data_path() {
         Some("data/Map001.json")
     );
 }
+
+#[test]
+fn scan_gaps_ignores_non_text_control_and_media_codes() {
+    let map = serde_json::json!({
+        "events": [
+            null,
+            {
+                "pages": [{
+                    "list": [
+                        {"code": 111, "indent": 0, "parameters": [12, "This is a long script branch"]},
+                        {"code": 118, "indent": 0, "parameters": ["label start here now"]},
+                        {"code": 119, "indent": 0, "parameters": ["jump to next label"]},
+                        {"code": 231, "indent": 0, "parameters": [1, "title background image file", 0, 0, 0, 0, 100, 100, 255, 0]},
+                        {"code": 241, "indent": 0, "parameters": [{"name": "battle theme music track", "pan": 0, "pitch": 100, "volume": 90}]},
+                        {"code": 250, "indent": 0, "parameters": [{"name": "sound effect click button", "pan": 0, "pitch": 100, "volume": 90}]},
+                        {"code": 320, "indent": 0, "parameters": [1, "Hero Name Changed"]},
+                        {"code": 356, "indent": 0, "parameters": ["CustomText Show hello world"]},
+                        {"code": 0, "indent": 0, "parameters": []}
+                    ]
+                }]
+            }
+        ]
+    });
+    let gaps = scan_gaps("data/Map001.json", &map, &HashSet::new());
+    let labels: Vec<&str> = gaps.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(!labels.iter().any(|l| l.starts_with("kode 111 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 118 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 119 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 231 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 241 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 250 ")), "got {labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("kode 320 ")), "expected 320 name change kept, got {labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("kode 356 ")), "expected 356 plugin command kept, got {labels:?}");
+}
+

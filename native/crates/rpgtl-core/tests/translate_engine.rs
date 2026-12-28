@@ -350,3 +350,62 @@ async fn mid_batch_cancel_flushes_completed_batch_and_keeps_rest_pending() {
     assert!(rows.iter().any(|r| r.status == "pending"), "remaining batch must stay pending");
     srv.abort();
 }
+
+#[tokio::test]
+async fn zh_prompt_label_and_rejected_draft_saved_on_error() {
+    use rpgtl_core::llm::lang_prompt_label;
+    assert!(
+        lang_prompt_label("zh").contains("Chinese"),
+        "got {}",
+        lang_prompt_label("zh")
+    );
+
+    let (base_url, srv) = spawn_mock_server(move |_head, body| {
+        let req: Value = serde_json::from_str(&body).unwrap();
+        let user: Value = serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let mut map = serde_json::Map::new();
+        for it in user["items"].as_array().unwrap() {
+            // Deliberately wrong number (16 instead of 15) to trigger num_diff rejection
+            map.insert(it["id"].as_i64().unwrap().to_string(), json!("Serangan +16"));
+        }
+        (
+            200,
+            vec![],
+            json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": Value::Object(map).to_string() } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("db.sqlite"), &dir.path().join("cache")).unwrap();
+    let mut cfg = GlobalConfig::default();
+    cfg.base_url = base_url;
+    cfg.model = "plain-model".to_string();
+    cfg.auto = false;
+    cfg.batch_size = 1;
+    cfg.concurrency = 1;
+    cfg.delay = 0;
+    cfg.fix_rounds = 0;
+    st.save_global_config(&cfg).unwrap();
+
+    let mut sess = st.begin_import("zh", "");
+    sess.add_file_bytes("data/Map001.json", r#"{"displayName":"攻击+15","events":[null]}"#.as_bytes()).unwrap();
+    let proj = sess.finish().unwrap();
+
+    let client = LlmClient::new();
+    let sum = run_translation(&st, &client, &proj.id, "sk-test", RunOptions::default(), CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(sum.error, 1);
+    let e = st.entries_for_project(&proj.id).unwrap().pop().unwrap();
+    assert_eq!(e.status, "error");
+    assert_eq!(e.translation, "Serangan +16");
+    assert!(!e.error.is_empty());
+
+    srv.abort();
+}
+

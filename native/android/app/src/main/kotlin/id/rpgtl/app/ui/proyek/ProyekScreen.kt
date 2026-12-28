@@ -29,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -60,6 +61,12 @@ fun ProyekScreen(
     val state by vm.state.collectAsState()
     val app = LocalContext.current.applicationContext as RpgtlApp
     val jobState by app.coordinator.state.collectAsState()
+    val activePid by app.activeProjectIdFlow.collectAsState()
+
+    LaunchedEffect(activePid, jobState is JobUiState.Finished, jobState is JobUiState.QuotaPaused) {
+        vm.refresh()
+    }
+
     val runningPid = when (val s = jobState) {
         is JobUiState.Running -> s.projectId
         is JobUiState.Pausing -> s.projectId
@@ -152,7 +159,7 @@ fun ProyekScreen(
             Text("Impor Game Baru", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             Text("Bahasa sumber", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf("auto" to "Otomatis", "ja" to "Jepang", "en" to "Inggris", "all" to "Semua").forEach { (code, label) ->
+                listOf("auto" to "Otomatis", "ja" to "Jepang", "zh" to "China", "en" to "Inggris", "all" to "Semua").forEach { (code, label) ->
                     FilterChip(
                         selected = state.srcLang == code,
                         onClick = { vm.setSrcLang(code) },
