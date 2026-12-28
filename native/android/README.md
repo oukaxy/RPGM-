@@ -20,12 +20,12 @@ Perangkat pengembangan lokal (`aarch64` Android) tidak memasang JDK/Gradle/Andro
 
 Alur build di CI:
 1. `cargo test --manifest-path native/Cargo.toml`
-2. `cargo ndk -t arm64-v8a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml --release`
-3. `cargo build --manifest-path native/Cargo.toml --lib --bin uniffi-bindgen --features bindgen`
+2. Dari direktori `native/`: `cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release`
+3. `cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen`
 4. Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./target/debug/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin`
 5. Dari direktori `native/android/`: `gradle testDebugUnitTest assembleDebug`
 
-> Catatan penting: `uniffi-bindgen generate` memanggil `cargo metadata` secara internal sehingga **wajib** dijalankan dengan `working-directory: native`.
+> Catatan penting: `cargo ndk` dan `uniffi-bindgen generate` memanggil `cargo metadata` secara internal sehingga **wajib** dijalankan dengan `working-directory: native`.
 
 ### Menjalankan via `workflow_dispatch`
 

@@ -51,13 +51,14 @@ jobs:
         run: cargo install cargo-ndk --locked
 
       - name: Build Rust .so for Android via cargo-ndk
+        working-directory: native
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           if [ "${{ inputs.build_armeabi_v7a }}" = "true" ]; then
-            cargo ndk -t arm64-v8a -t armeabi-v7a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml -p rpgtl-core --release
+            cargo ndk -t arm64-v8a -t armeabi-v7a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release
           else
-            cargo ndk -t arm64-v8a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml -p rpgtl-core --release
+            cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release
           fi
 
       - name: Build host cdylib and uniffi-bindgen
