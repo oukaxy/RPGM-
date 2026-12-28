@@ -4,11 +4,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Vector "RT" monogram matching manifest.json (#3b5bdb background, white letters) -->
+    <!-- Transparent placeholder layer so adaptive icon shows full-bleed ic_launcher_art cleanly -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M29,34 L46,34 C53.5,34 58,38 58,44.5 C58,49.5 55.2,53 50.8,54.4 L59,74 L50.8,74 L43.4,55.5 L36.6,55.5 L36.6,74 L29,74 Z M36.6,40.4 L36.6,49.2 L45.3,49.2 C48.7,49.2 50.4,47.5 50.4,44.8 C50.4,42.1 48.7,40.4 45.3,40.4 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M61,34 L86,34 L86,40.5 L77.3,40.5 L77.3,74 L69.7,74 L69.7,40.5 L61,40.5 Z" />
+        android:fillColor="#00000000"
+        android:pathData="M0,0h1v1h-1z" />
 </vector>

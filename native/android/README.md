@@ -1,6 +1,6 @@
-# `native/android` — RPG Maker Translator Native Android
+# `native/android` — RPGM+ Native Android
 
-Aplikasi Android native berbasis **Kotlin + Jetpack Compose (Material 3)** sebagai UI tipis di atas mesin Rust **`rpgtl-core`** melalui **UniFFI 0.28**.
+Aplikasi Android native **RPGM+** berbasis **Kotlin + Jetpack Compose (Material 3)** sebagai UI tipis di atas mesin Rust **`rpgtl-core`** melalui **UniFFI 0.28**.
 
 ## Arsitektur
 

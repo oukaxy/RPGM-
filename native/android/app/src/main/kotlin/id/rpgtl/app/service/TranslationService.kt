@@ -200,7 +200,7 @@ class TranslationService : Service() {
         }
         return NotificationCompat.Builder(this, RpgtlApp.CHANNEL_PROGRESS)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle(if (phase.isNotBlank()) "RPG Translator — $phase" else "RPG Translator")
+            .setContentTitle(if (phase.isNotBlank()) "RPGM+ — $phase" else "RPGM+")
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
