@@ -6,3 +6,8 @@
 /native/android/local.properties
 *.apk
 /.superpowers/
+*.jks
+*.keystore
+*.p12
+*.pfx
+

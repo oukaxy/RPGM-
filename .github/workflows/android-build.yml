@@ -83,23 +83,36 @@ jobs:
         with:
           gradle-version: "8.12"
 
+      - name: Decode persistent signing keystore (optional)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/rpgtl-signing.keystore"
+            if [ -s "$RUNNER_TEMP/rpgtl-signing.keystore" ]; then
+              echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/rpgtl-signing.keystore" >> "$GITHUB_ENV"
+              echo "Menggunakan keystore tetap dari GitHub Secrets."
+            else
+              echo "::warning::ANDROID_KEYSTORE_B64 gagal didekode; fallback ke debug keystore sementara."
+            fi
+          else
+            echo "::warning::Secrets ANDROID_KEYSTORE_* belum lengkap; fallback ke debug keystore sementara."
+          fi
+
       - name: Run JVM unit tests and assembleDebug
         working-directory: native/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ "${{ inputs.build_armeabi_v7a }}" = "true" ]; then
             gradle testDebugUnitTest assembleDebug -PextraAbis=armeabi-v7a
           else
             gradle testDebugUnitTest assembleDebug
-          fi
-
-      - name: Decode release keystore (optional)
-        if: ${{ inputs.build_release == true }}
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-        run: |
-          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            echo "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
 
       - name: Assemble release APK (optional)
@@ -116,9 +129,9 @@ jobs:
             gradle assembleRelease
           fi
 
-      - name: Cleanup release keystore
+      - name: Cleanup signing keystore
         if: always()
-        run: rm -f "$RUNNER_TEMP/release.jks"
+        run: rm -f "$RUNNER_TEMP/rpgtl-signing.keystore"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4

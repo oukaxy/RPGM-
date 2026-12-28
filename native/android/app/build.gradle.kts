@@ -13,7 +13,15 @@ val extraAbisProp = (findProperty("extraAbis") as String?)
     ?: emptyList()
 
 val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() && File(releaseKeystorePath).exists()
+val releaseStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+val hasReleaseSigning =
+    !releaseKeystorePath.isNullOrBlank() &&
+        File(releaseKeystorePath).exists() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "id.rpgtl.app"
@@ -37,9 +45,9 @@ android {
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = File(releaseKeystorePath!!)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -47,6 +55,9 @@ android {
     buildTypes {
         getByName("debug") {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         getByName("release") {
             isMinifyEnabled = false
