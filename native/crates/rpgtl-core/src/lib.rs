@@ -1,3 +1,8 @@
+pub mod config;
+pub mod error;
+pub mod glossary;
+pub mod vocab;
+
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
