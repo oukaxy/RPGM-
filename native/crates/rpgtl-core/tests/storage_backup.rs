@@ -415,3 +415,89 @@ fn preview_dedup_scales_latin_tokens_and_where_pushdown_matches_filters() {
     );
 }
 
+#[test]
+fn storage_todo_filter_bulk_replace_fast_path_same_file_sim_and_vacuum() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("rpgtl.db"), &dir.path().join("cache")).unwrap();
+
+    // Verify todo_entries_for_project skips done/edited/skipped and filters categories
+    let mut sess = st.begin_import("ja", "");
+    sess.add_file_bytes(
+        "data/Items.json",
+        r#"[null,{"name":"薬草","description":"HPを回復する"}]"#.as_bytes(),
+    )
+    .unwrap();
+    sess.add_file_bytes(
+        "data/Map001.json",
+        r#"{"displayName":"村","events":[null,{"pages":[{"list":[{"code":101,"indent":0,"parameters":["",0,0,2]},{"code":401,"indent":0,"parameters":["こんにちは勇者さま"]},{"code":101,"indent":0,"parameters":["",0,0,2]},{"code":401,"indent":0,"parameters":["こんにちは勇者さん"]},{"code":0,"indent":0,"parameters":[]}]}]}]}"#.as_bytes(),
+    )
+    .unwrap();
+    let proj = sess.finish().unwrap();
+
+    let all = st.entries_for_project(&proj.id).unwrap();
+    let first_item = all.iter().find(|e| e.file == "data/Items.json").unwrap();
+    st.set_entry_translation_status(first_item.id, "Ramuan", "done", "", false).unwrap();
+
+    assert_eq!(
+        st.todo_entries_for_project(&proj.id, Some(&[])).unwrap().len(),
+        0
+    );
+    let todo_all = st.todo_entries_for_project(&proj.id, None).unwrap();
+    assert_eq!(todo_all.len(), all.len() - 1);
+    let todo_dialog = st
+        .todo_entries_for_project(&proj.id, Some(&["dialog".to_string()]))
+        .unwrap();
+    assert_eq!(todo_dialog.len(), 2);
+
+    // Verify bulk_replace fast path preserves escape codes
+    st.update_entry_manual(&proj.id, todo_dialog[0].id, r"\C[1]Halo pahlawan", true).unwrap();
+    let br = st
+        .bulk_replace_respecting_escapes(
+            &EntryFilter {
+                project_id: proj.id.clone(),
+                category: Some("dialog".to_string()),
+                ..Default::default()
+            },
+            "Halo",
+            "Hai",
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(br.updated, 1);
+    assert_eq!(
+        st.get_entry_detail(&proj.id, todo_dialog[0].id).unwrap().translation,
+        r"\C[1]Hai pahlawan"
+    );
+
+    // Same-file similar entry is prioritized over earlier rows from another file
+    let detail = st.get_entry_detail(&proj.id, todo_dialog[1].id).unwrap();
+    assert!(
+        detail.similar_refs.iter().any(|s| s.id == todo_dialog[0].id),
+        "expected same-file similar entry, got {:?}",
+        detail.similar_refs
+    );
+
+    // Verify composite index idx_entries_proj_orig_sp exists
+    assert!(st.has_index("idx_entries_proj_orig_sp").unwrap());
+
+    // Populate large cache and ensure clear_cache shrinks DB+WAL bytes via VACUUM + checkpoint
+    let big: Vec<(String, String)> = (0..500)
+        .map(|i| (format!("k{i}"), "x".repeat(4000)))
+        .collect();
+    st.cache_put_many(&big).unwrap();
+    let wal_path = dir.path().join("rpgtl.db-wal");
+    let total_bytes = || {
+        st.storage_stats().unwrap().db_bytes
+            + std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0)
+    };
+    let before = total_bytes();
+    st.clear_cache().unwrap();
+    let after = total_bytes();
+    assert!(
+        after < before,
+        "expected VACUUM after clear_cache to shrink DB+WAL ({after} < {before})"
+    );
+}
+
+

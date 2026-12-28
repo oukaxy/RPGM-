@@ -283,6 +283,9 @@ impl Storage {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
              CREATE TABLE IF NOT EXISTS projects (
                  id TEXT PRIMARY KEY,
                  meta_json TEXT NOT NULL,
@@ -309,6 +312,7 @@ impl Storage {
              CREATE INDEX IF NOT EXISTS idx_entries_proj_file ON entries(project_id, file);
              CREATE INDEX IF NOT EXISTS idx_entries_proj_status ON entries(project_id, status);
              CREATE INDEX IF NOT EXISTS idx_entries_proj_cat ON entries(project_id, category);
+             CREATE INDEX IF NOT EXISTS idx_entries_proj_orig_sp ON entries(project_id, original, speaker);
              CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(hash);
              CREATE TABLE IF NOT EXISTS orig_files (
                  project_id TEXT NOT NULL,
@@ -526,6 +530,51 @@ impl Storage {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn todo_entries_for_project(
+        &self,
+        project_id: &str,
+        cats: Option<&[String]>,
+    ) -> Result<Vec<EntryRecord>, RpgtlError> {
+        if let Some(c) = cats {
+            if c.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let mut args = vec![SqlValue::Text(project_id.to_string())];
+        let mut sql = String::from(
+            "SELECT id, project_id, file, category, status, '', original, '', '', '', 0, 0, payload_json
+             FROM entries
+             WHERE project_id = ? AND status IN ('pending','error','translating')",
+        );
+        if let Some(c) = cats {
+            let placeholders = vec!["?"; c.len()].join(",");
+            sql.push_str(&format!(" AND category IN ({placeholders})"));
+            for cat in c {
+                args.push(SqlValue::Text(cat.clone()));
+            }
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), row_to_entry)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_index(&self, name: &str) -> Result<bool, RpgtlError> {
+        let conn = self.conn.lock().unwrap();
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1 LIMIT 1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
     }
 
     pub fn count_project_entries(&self, project_id: &str) -> Result<(u64, u64), RpgtlError> {
@@ -1059,30 +1108,45 @@ impl Storage {
 
         let glossary_hits = terms_for(&gl, &format!("{}\n{}", e.original, e.speaker));
 
-        // Top similar translated entries (cap scan to 3000 rows for mobile responsiveness)
-        let mut sim_stmt = conn.prepare(
-            "SELECT id, original, translation FROM entries
-             WHERE project_id=?1 AND id!=?2 AND status IN ('done','edited') AND translation!=''
-             LIMIT 3000",
-        )?;
+        // Top similar translated entries: prioritize same file first, filter length in SQLite
         let mut sims = Vec::new();
-        let mut sim_rows = sim_stmt.query(params![project_id, e.id])?;
-        while let Some(r) = sim_rows.next()? {
-            let sid: i64 = r.get(0)?;
-            let orig: String = r.get(1)?;
-            let tr: String = r.get(2)?;
-            if orig != e.original && orig.chars().count() <= 160 {
-                let sc = similarity(&e.original, &orig);
-                if sc >= 0.55 {
-                    sims.push(SimilarRef {
-                        id: sid,
-                        original: orig,
-                        translation: tr,
-                        score: sc,
-                    });
+        let mut push_sims = |sql: &str, p_file: &str| -> Result<(), RpgtlError> {
+            let mut sim_stmt = conn.prepare(sql)?;
+            let mut sim_rows = sim_stmt.query(params![project_id, e.id, p_file])?;
+            while let Some(r) = sim_rows.next()? {
+                let sid: i64 = r.get(0)?;
+                let orig: String = r.get(1)?;
+                let tr: String = r.get(2)?;
+                if orig != e.original {
+                    let sc = similarity(&e.original, &orig);
+                    if sc >= 0.55 {
+                        sims.push(SimilarRef {
+                            id: sid,
+                            original: orig,
+                            translation: tr,
+                            score: sc,
+                        });
+                    }
                 }
             }
-        }
+            Ok(())
+        };
+        push_sims(
+            "SELECT id, original, translation FROM entries
+             WHERE project_id=?1 AND id!=?2 AND file=?3
+               AND status IN ('done','edited') AND translation!=''
+               AND LENGTH(original)<=160
+             LIMIT 1000",
+            &e.file,
+        )?;
+        push_sims(
+            "SELECT id, original, translation FROM entries
+             WHERE project_id=?1 AND id!=?2 AND file!=?3
+               AND status IN ('done','edited') AND translation!=''
+               AND LENGTH(original)<=160
+             LIMIT 2000",
+            &e.file,
+        )?;
         sims.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         sims.truncate(3);
 
@@ -1275,7 +1339,6 @@ impl Storage {
         if find.is_empty() {
             return Err(RpgtlError::InvalidInput("Teks yang dicari tidak boleh kosong".to_string()));
         }
-        let ids = self.collect_filtered_ids(filter, measurer)?;
         let re = if case_sensitive {
             Regex::new(&regex::escape(find)).unwrap()
         } else {
@@ -1285,17 +1348,11 @@ impl Storage {
         let mut updated = 0u64;
         let mut skipped_escapes = 0u64;
 
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        for id in ids {
-            let tr: String = tx.query_row("SELECT translation FROM entries WHERE id=?1", params![id], |r| r.get(0))?;
-            if tr.is_empty() {
-                continue;
-            }
+        let mut apply_replace = |tr: &str| -> Option<String> {
             let mut next = String::with_capacity(tr.len());
             let mut last = 0usize;
             let mut changed = false;
-            while let Ok(Some(m)) = mask_re.find_from_pos(&tr, last) {
+            while let Ok(Some(m)) = mask_re.find_from_pos(tr, last) {
                 let seg = &tr[last..m.start()];
                 let rseg = re.replace_all(seg, regex::NoExpand(replace));
                 if rseg != seg {
@@ -1318,12 +1375,62 @@ impl Storage {
                 changed = true;
             }
             next.push_str(&rtail);
-            if changed {
-                tx.execute(
-                    "UPDATE entries SET translation=?1 WHERE id=?2",
-                    params![next, id],
-                )?;
-                updated += 1;
+            if changed { Some(next) } else { None }
+        };
+
+        let matcher = Self::build_search_matcher(filter)?;
+        let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
+
+        if simple_sql {
+            let (where_sql, args) = Self::build_entry_where(filter);
+            let mut changes: Vec<(i64, String)> = Vec::new();
+            let mut conn = self.conn.lock().unwrap();
+            {
+                let sql = format!(
+                    "SELECT id, translation FROM entries WHERE {where_sql} AND translation != '' ORDER BY id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(args.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let tr: String = r.get(1)?;
+                    if let Some(next) = apply_replace(&tr) {
+                        changes.push((id, next));
+                    }
+                }
+            }
+            if !changes.is_empty() {
+                let tx = conn.transaction()?;
+                {
+                    let mut upd = tx.prepare("UPDATE entries SET translation=?1 WHERE id=?2")?;
+                    for (id, next) in changes {
+                        upd.execute(params![next, id])?;
+                        updated += 1;
+                    }
+                }
+                tx.commit()?;
+            }
+            return Ok(BulkReplaceResult {
+                updated,
+                skipped_escapes,
+            });
+        }
+
+        let ids = self.collect_filtered_ids(filter, measurer)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut sel = tx.prepare("SELECT translation FROM entries WHERE id=?1")?;
+            let mut upd = tx.prepare("UPDATE entries SET translation=?1 WHERE id=?2")?;
+            for id in ids {
+                let tr: String = sel.query_row(params![id], |r| r.get(0))?;
+                if tr.is_empty() {
+                    continue;
+                }
+                if let Some(next) = apply_replace(&tr) {
+                    upd.execute(params![next, id])?;
+                    updated += 1;
+                }
             }
         }
         tx.commit()?;
@@ -1439,12 +1546,13 @@ impl Storage {
     pub fn clear_cache(&self) -> Result<(), RpgtlError> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM cache", [])?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
     pub fn reset_all(&self) -> Result<(), RpgtlError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM projects; DELETE FROM cache; DELETE FROM settings;")?;
+        conn.execute_batch("DELETE FROM projects; DELETE FROM cache; DELETE FROM settings; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 

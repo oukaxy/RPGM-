@@ -729,11 +729,15 @@ pub async fn run_translation(
         let masked = mask_text(&orig);
         let e0 = &ents[0];
         let p = *pos_map.get(&e0.id).unwrap_or(&0);
-        let ctx: Vec<String> = all[p.saturating_sub(3)..p]
-            .iter()
-            .filter(|x| x.file == e0.file)
-            .map(|x| mask_text(&x.original).text.chars().take(200).collect())
-            .collect();
+        let ctx: Vec<String> = if matches!(e0.category.as_str(), "dialog" | "scroll" | "choice") {
+            all[p.saturating_sub(3)..p]
+                .iter()
+                .filter(|x| x.file == e0.file)
+                .map(|x| mask_text(&x.original).text.chars().take(200).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let similar = if orig.chars().count() <= 120 {
             tm.get(&sim_norm(&orig)).and_then(|(rf, rt)| {
                 if rf != &orig && mask_text(rf).tokens.is_empty() && mask_text(rt).tokens.is_empty() {

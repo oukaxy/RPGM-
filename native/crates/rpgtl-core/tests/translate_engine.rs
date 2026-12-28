@@ -409,3 +409,109 @@ async fn zh_prompt_label_and_rejected_draft_saved_on_error() {
     srv.abort();
 }
 
+#[tokio::test]
+async fn compressed_prompt_omits_empty_context_and_db_skips_context() {
+    use rpgtl_core::llm::{build_messages, format_messages_json, PromptUnit};
+
+    let msgs = build_messages(
+        "ja",
+        "id",
+        &[PromptUnit {
+            id: 0,
+            text: "薬草".to_string(),
+            speaker: String::new(),
+            terms: vec![],
+            notes: vec![],
+            similar: None,
+            hint: None,
+            limit: None,
+            max_chars: 12,
+        }],
+        &[],
+        "",
+    );
+    let sys = &msgs[0].content;
+    assert!(
+        sys.chars().count() < 2200,
+        "system prompt should be compact (<2200 chars), got {}",
+        sys.chars().count()
+    );
+    for kw in ["⟦n⟧", "glossary", "similar", "max_chars", "JSON"] {
+        assert!(sys.contains(kw), "compressed prompt missing rule keyword {kw}");
+    }
+    let user_val: Value = serde_json::from_str(&msgs[1].content).unwrap();
+    assert!(
+        user_val.get("context").is_none(),
+        "empty context must be omitted from payload: {user_val}"
+    );
+
+    // OpenRouter cache_control gating
+    let or_claude = format_messages_json(&msgs, true, "anthropic/claude-3.5-sonnet", true);
+    assert_eq!(
+        or_claude[0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    let or_ds = format_messages_json(&msgs, true, "deepseek/deepseek-chat", true);
+    assert!(or_ds[0]["content"].is_string());
+    let non_or = format_messages_json(&msgs, false, "anthropic/claude-3.5-sonnet", true);
+    assert!(non_or[0]["content"].is_string());
+
+    // Non-dialog database entries must not send context from preceding rows
+    let seen_user = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let su2 = seen_user.clone();
+    let (base_url, srv) = spawn_mock_server(move |_head, body| {
+        let req: Value = serde_json::from_str(&body).unwrap();
+        let u: Value = serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        su2.lock().unwrap().push(u.clone());
+        let mut map = serde_json::Map::new();
+        for it in u["items"].as_array().unwrap() {
+            map.insert(it["id"].as_i64().unwrap().to_string(), json!("Ramuan"));
+        }
+        (
+            200,
+            vec![],
+            json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": Value::Object(map).to_string() } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("db.sqlite"), &dir.path().join("cache")).unwrap();
+    let mut cfg = GlobalConfig::default();
+    cfg.base_url = base_url;
+    cfg.model = "plain-model".to_string();
+    cfg.auto = false;
+    cfg.batch_size = 1;
+    cfg.concurrency = 1;
+    cfg.delay = 0;
+    cfg.fix_rounds = 0;
+    st.save_global_config(&cfg).unwrap();
+
+    let mut sess = st.begin_import("ja", "");
+    sess.add_file_bytes(
+        "data/Items.json",
+        r#"[null,{"name":"薬草","description":"HPを回復する"},{"name":"毒消し草","description":"毒を治す"}]"#.as_bytes(),
+    )
+    .unwrap();
+    let proj = sess.finish().unwrap();
+
+    let client = LlmClient::new();
+    let sum = run_translation(&st, &client, &proj.id, "sk-test", RunOptions::default(), CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(sum.done, 4);
+    for req in seen_user.lock().unwrap().iter() {
+        assert!(
+            req.get("context").is_none(),
+            "database batch should omit context, got {req}"
+        );
+    }
+
+    srv.abort();
+}
+
+

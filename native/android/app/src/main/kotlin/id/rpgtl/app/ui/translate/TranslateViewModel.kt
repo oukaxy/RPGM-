@@ -9,6 +9,7 @@ import id.rpgtl.app.service.TranslationRequest
 import id.rpgtl.app.service.TranslationService
 import id.rpgtl.app.userMessage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,7 @@ class TranslateViewModel(application: Application) : AndroidViewModel(applicatio
     private val app = application as RpgtlApp
     private val _state = MutableStateFlow(TranslateUiState())
     val state: StateFlow<TranslateUiState> = _state.asStateFlow()
+    private var estimateJob: Job? = null
 
     init {
         refresh()
@@ -113,7 +115,8 @@ class TranslateViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun recomputeEstimate(pid: String, selected: Set<String>, totalCats: Int) {
-        viewModelScope.launch(Dispatchers.IO) {
+        estimateJob?.cancel()
+        estimateJob = viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val catsArg = when {
                     selected.isEmpty() -> emptyList()

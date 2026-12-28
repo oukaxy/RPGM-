@@ -1050,13 +1050,9 @@ impl RpgtlEngine {
         let meta = self.storage.get_project(&project_id)?;
         let gcfg = self.storage.load_global_config()?;
         let pcfg = self.storage.load_project_config(&project_id)?;
-        let all = self.storage.entries_for_project(&project_id)?;
-        let filtered = if let Some(ref c) = cats {
-            let set: std::collections::HashSet<&str> = c.iter().map(String::as_str).collect();
-            all.into_iter().filter(|e| set.contains(e.category.as_str())).collect()
-        } else {
-            all
-        };
+        let filtered = self
+            .storage
+            .todo_entries_for_project(&project_id, cats.as_deref())?;
         let est = calc_estimate_cost(&filtered, &gcfg, &pcfg, &meta.src);
         Ok(FfiCostEstimate {
             items: est.items,

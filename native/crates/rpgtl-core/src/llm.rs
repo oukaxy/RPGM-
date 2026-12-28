@@ -170,27 +170,16 @@ pub fn build_messages(
     let s_lbl = lang_prompt_label(src);
     let t_lbl = lang_prompt_label(tgt);
     let system = format!(
-        "You translate RPG game text from {s_lbl} to {t_lbl}.
+        "Translate RPG text from {s_lbl} to {t_lbl}.
 Rules:
-- Keep every ⟦n⟧ token exactly as given: same count, same form. Never translate, add, or remove them.
-- Never translate or alter anything that looks like code: function names and keywords (if, en, else, true, false, nil), variable names (s[12], v[3], $gameVariables), file names, or key=value strings. \"if\" must never become \"jika\"/\"if\"-equivalents. Copy them verbatim. For labels like \"bait:⟦0⟧\", translate only the label word and keep the token.
-- A ⟦n⟧ token stands for one game code (color, name, variable, icon, function call). Treat it as an opaque word: keep it attached to the same neighbouring word as in the source (\"⟦0⟧Potion\" -> \"⟦0⟧Ramuan\", no added space or punctuation), never split, merge, or replace it.
-- Never write game codes yourself: no backslash codes (\\C[2], \\V[1], \\N[1]), no <tags>, no %1 placeholders unless they appear as ⟦n⟧ tokens in the source. If the source has none, the translation has none.
-- If an item is only code, a number, a variable/file/switch name, or key=value pairs, copy it unchanged. Do not fix, normalise, or reformat code: keep brackets, parentheses, operators, digits, and letter case exactly. Never translate identifiers (CamelCase, snake_case, ALL_CAPS).
-- Keep line breaks as line breaks and keep the same number of lines when possible.
-- Translate every word into {t_lbl}. Never leave Japanese, Chinese, or Korean characters in the translation and never mix source-language words into the sentence; romanize a name if you must keep it. Reply only in {t_lbl}.
-- Slang, crude, and adult terms in the source must also be translated, using their natural equivalents in {t_lbl}. Never leave them in the source language and never skip, censor, or summarise a line.
-- HARD RULE: the output language is {t_lbl} and nothing else. Never answer in French, Spanish, Portuguese, German, Italian or any other language, even for very short lines, quotes, or lines that look already translated. Do not copy the language of a neighbouring line.
-- The source may already be machine-translated, half-translated, or contain stray words from other languages (e.g. Portuguese \"mesmo\", \"você\", Spanish \"gracias\", \"pero\") or typos. Fix all of them: the result must be clean, correctly spelled {t_lbl} with no leftover foreign words.
-- Translate as natural game dialogue. Keep names consistent. Keep short UI terms short.
-- If an item has \"glossary\", every term listed there must appear in that item's translation exactly as its \"to\" value, in the same wording every time (never a synonym or a different word for the same term).
-- If an item has \"similar\" ({{from, to}}), it is almost identical to a line already translated: reuse the same wording as \"to\" and change only what differs (numbers, names). Numbers in your translation must be exactly the numbers in the current item's text, never copied from \"to\". Keep the same vocabulary.
-- If an item has \"note\", follow it.{style_line}
-- If \"character_notes\" is given, follow each note for lines spoken by that speaker; it overrides the general style guide.
-- If an item has max_chars_per_line and max_lines, the translation must fit: break lines with \\n, never exceed max_chars_per_line characters per line (not counting ⟦n⟧ tokens) or max_lines lines. Indonesian and English run longer than Japanese, so shorten the wording when needed and keep the meaning.
-- If an item has max_chars, it is a short label (menu entry, name, term, or choice): the translation must be one line of at most max_chars characters (not counting ⟦n⟧ tokens), with no line breaks. Prefer a shorter synonym or a common abbreviation over a long phrase, and keep the meaning.
-- \"context\" holds earlier lines for reference only. Do not translate or return them.
-- Reply with one JSON object only, no code fence, no commentary: {{\"0\":\"translation\",\"1\":\"translation\"}}. One key per item, using the item's id."
+- Keep every ⟦n⟧ token verbatim (same count, attached to same word, no added spaces). Never emit raw codes (\\C[2], \\V[1], <tags>, %1) unless given as ⟦n⟧.
+- Copy code, identifiers (CamelCase/snake_case/ALL_CAPS), keywords (if/else/true/false/nil), vars (s[12], v[3], $gameVariables), filenames, numbers, and key=value verbatim. For \"label:⟦0⟧\", translate only the label.
+- Keep line breaks and line count when possible.
+- Output ONLY natural {t_lbl}: no CJK/source or other foreign words (romanize names if needed). Translate slang, crude, and adult terms naturally without censoring, skipping, or summarizing. Fix stray MT words or typos.
+- For \"glossary\", use each \"to\" value verbatim. For \"similar\" ({{from,to}}), reuse wording/vocab but keep ONLY the current item's numbers. Follow \"note\" and \"character_notes\" (overrides style guide).{style_line}
+- Respect \"max_chars_per_line\"/\"max_lines\" (break with \\n, exclude ⟦n⟧; shorten if needed) and \"max_chars\" (single line, exclude ⟦n⟧).
+- \"context\" (if present) is reference only; do not translate or return it.
+- Return ONE JSON object only (no code fence/commentary): {{\"0\":\"translation\",\"1\":\"translation\"}} keyed by item id."
     );
 
     let mut cns: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -230,7 +219,9 @@ Rules:
         .collect();
 
     let mut payload = Map::new();
-    payload.insert("context".to_string(), json!(context));
+    if !context.is_empty() {
+        payload.insert("context".to_string(), json!(context));
+    }
     if !cns.is_empty() {
         let notes_arr: Vec<Value> = cns
             .into_iter()
@@ -252,10 +243,48 @@ Rules:
     ]
 }
 
+fn supports_openrouter_cache_control(model: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:anthropic/|claude|gemini)").unwrap())
+        .is_match(model)
+}
+
+pub fn format_messages_json(
+    messages: &[ChatMessage],
+    openrouter: bool,
+    model: &str,
+    allow_cache_control: bool,
+) -> Value {
+    let use_cache = openrouter && allow_cache_control && supports_openrouter_cache_control(model);
+    if !use_cache {
+        return json!(messages);
+    }
+    let arr: Vec<Value> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == 0 && m.role == "system" {
+                json!({
+                    "role": m.role,
+                    "content": [{
+                        "type": "text",
+                        "text": m.content,
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                })
+            } else {
+                json!(m)
+            }
+        })
+        .collect();
+    Value::Array(arr)
+}
+
 pub struct LlmClient {
     http: Client,
     cap_boost_x100: AtomicU64,
     no_effort: AtomicBool,
+    no_cache_ctrl: AtomicBool,
 }
 
 impl Default for LlmClient {
@@ -274,6 +303,7 @@ impl LlmClient {
             http,
             cap_boost_x100: AtomicU64::new(100),
             no_effort: AtomicBool::new(false),
+            no_cache_ctrl: AtomicBool::new(false),
         }
     }
 
@@ -290,6 +320,7 @@ impl LlmClient {
             http: self.http.clone(),
             cap_boost_x100: AtomicU64::new(self.cap_boost_x100.load(Ordering::Relaxed)),
             no_effort: AtomicBool::new(self.no_effort.load(Ordering::Relaxed)),
+            no_cache_ctrl: AtomicBool::new(self.no_cache_ctrl.load(Ordering::Relaxed)),
         }
     }
 
@@ -298,6 +329,8 @@ impl LlmClient {
             .store(other.cap_boost_x100.load(Ordering::Relaxed), Ordering::Relaxed);
         self.no_effort
             .store(other.no_effort.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.no_cache_ctrl
+            .store(other.no_cache_ctrl.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub async fn chat(
@@ -344,11 +377,16 @@ impl LlmClient {
             && !openrouter
             && !extra.contains_key("reasoning_effort")
             && !extra.contains_key("reasoning");
+        let allow_cache_ctrl = !self.no_cache_ctrl.load(Ordering::Relaxed);
+        let sent_cache_ctrl = openrouter && allow_cache_ctrl && supports_openrouter_cache_control(&cfg.model);
 
         let mut body = Map::new();
         body.insert("model".to_string(), json!(cfg.model));
         body.insert("temperature".to_string(), json!(cfg.temperature));
-        body.insert("messages".to_string(), json!(messages));
+        body.insert(
+            "messages".to_string(),
+            format_messages_json(messages, openrouter, &cfg.model, allow_cache_ctrl),
+        );
         if !cap_from_extra {
             body.insert("max_tokens".to_string(), json!(cap_tok));
         }
@@ -435,6 +473,25 @@ impl LlmClient {
             }
             if status == 402 {
                 return Err(LlmErrDetail::fatal(ui_msg::CREDIT));
+            }
+            static RE_CACHE: OnceLock<Regex> = OnceLock::new();
+            if sent_cache_ctrl
+                && status == 400
+                && RE_CACHE
+                    .get_or_init(|| Regex::new(r"(?i)cache_control|content.*(?:string|array)").unwrap())
+                    .is_match(&detail)
+            {
+                self.no_cache_ctrl.store(true, Ordering::Relaxed);
+                return Err(LlmErrDetail {
+                    message: "Provider tidak menerima cache_control; diulang tanpa cache_control".to_string(),
+                    status,
+                    fatal: false,
+                    aborted: false,
+                    retry_after_ms: Some(0),
+                    split: false,
+                    no_retry: false,
+                    usage: None,
+                });
             }
             static RE_EFF: OnceLock<Regex> = OnceLock::new();
             if send_effort
