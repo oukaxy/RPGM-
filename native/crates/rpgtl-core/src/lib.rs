@@ -1,8 +1,10 @@
 pub mod config;
 pub mod error;
 pub mod glossary;
+pub mod rgss3a;
 pub mod text;
 pub mod vocab;
+pub mod zip_io;
 
 uniffi::setup_scaffolding!();
 
