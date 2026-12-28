@@ -131,28 +131,43 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
             {
                 "pages": [{
                     "list": [
+                        {"code": 101, "indent": 0, "parameters": ["シロクマ face image file", 0, 0, 2, "Hero Speaker Name"]},
+                        {"code": 45, "indent": 0, "parameters": ["this.character(7).requestBall(1)"]},
                         {"code": 111, "indent": 0, "parameters": [12, "This is a long script branch"]},
                         {"code": 118, "indent": 0, "parameters": ["label start here now"]},
                         {"code": 119, "indent": 0, "parameters": ["jump to next label"]},
+                        {"code": 132, "indent": 0, "parameters": [{"name": "battle theme bgm track"}]},
                         {"code": 231, "indent": 0, "parameters": [1, "title background image file", 0, 0, 0, 0, 100, 100, 255, 0]},
                         {"code": 241, "indent": 0, "parameters": [{"name": "battle theme music track", "pan": 0, "pitch": 100, "volume": 90}]},
                         {"code": 250, "indent": 0, "parameters": [{"name": "sound effect click button", "pan": 0, "pitch": 100, "volume": 90}]},
                         {"code": 320, "indent": 0, "parameters": [1, "Hero Name Changed"]},
+                        {"code": 355, "indent": 0, "parameters": ["play_voice(\"Audio/VOICE/970701a02\")"]},
                         {"code": 356, "indent": 0, "parameters": ["CustomText Show hello world"]},
                         {"code": 0, "indent": 0, "parameters": []}
                     ]
                 }]
             }
-        ]
+        ],
+        "formula": "attack damage formula text",
+        "b64": "AgAAAAgAAABkAAAAAQAAACAD",
+        "note": "some internal plugin note text",
+        "characterName": "hero walking sprite sheet",
+        "battler_name": "dragon boss battler image"
     });
     let gaps = scan_gaps("data/Map001.json", &map, &HashSet::new());
     let labels: Vec<&str> = gaps.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(!labels.iter().any(|l| l.starts_with("kode 45 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 111 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 118 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 119 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 132 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 231 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 241 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 250 ")), "got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 355 ")), "expected Audio path ignored, got {labels:?}");
+    assert!(!labels.iter().any(|l| l.ends_with(".formula") || l.ends_with(".b64") || l.ends_with(".note") || l.ends_with(".characterName") || l.ends_with(".battler_name")), "got {labels:?}");
+    let g101 = gaps.iter().find(|(k, _)| k.starts_with("kode 101 "));
+    assert!(g101.is_some() && g101.unwrap().1.n == 1 && g101.unwrap().1.samples[0].contains("Hero Speaker"), "got {g101:?}");
     assert!(labels.iter().any(|l| l.starts_with("kode 320 ")), "expected 320 name change kept, got {labels:?}");
     assert!(labels.iter().any(|l| l.starts_with("kode 356 ")), "expected 356 plugin command kept, got {labels:?}");
 }

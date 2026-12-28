@@ -37,7 +37,7 @@ pub const ESC_PATTERN: &str = concat!(
     r"|\\[Ff][RrIiBb](?![A-Za-z])",
     r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>\\])",
     r"|</?[A-Za-z][ -;=?-~]{0,40}>",
-    r"|\b[A-Za-z_][A-Za-z0-9_]*\((?=[^)\n]*(?:\[\d+\]|\\[A-Za-z]+\[))(?:[^()\n]|\([^()\n]*\))*\)",
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\((?=[^)\n]{0,240}(?:\[\d+\]|\\[A-Za-z]+\[))(?:[^()\n]+|\([^()\n]*\))*\)",
     r"|\b[sv]\[\d+\]",
     r"|\$game[A-Za-z]+(?:\.[A-Za-z0-9_]+|\[[^\]\n]*\])*",
     r"|%\d",
@@ -53,8 +53,105 @@ pub fn esc_regex() -> &'static FancyRegex {
     RE.get_or_init(|| FancyRegex::new(ESC_PATTERN).expect("ESC_PATTERN must compile"))
 }
 
+pub const ESC_FAST_PATTERN: &str = concat!(
+    r"\\[A-Za-z]{1,12}<[^>\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]*>",
+    r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>\\])",
+    r"|</?[A-Za-z][ -;=?-~]{0,40}>",
+    r"|\b[sv]\[\d+\]",
+    r"|\$game[A-Za-z]+(?:\.[A-Za-z0-9_]+|\[[^\]\n]*\])*",
+    r"|%\d",
+    r"|#\{[^}\n]*\}",
+    r"|\$\{[^}\n]*\}",
+    r"|\{\{[^}\n]*\}\}",
+    r"|\{\d+\}",
+    r"|[¥￥]"
+);
+
+fn esc_fast_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(ESC_FAST_PATTERN).expect("ESC_FAST_PATTERN must compile"))
+}
+
+#[inline]
+pub fn may_have_esc(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'\\' | b'<' | b'%' | b'{' | b'$' | b'['))
+        || s.contains(['¥', '￥'])
+}
+
+#[inline]
+pub fn needs_fancy_esc(s: &str) -> bool {
+    (s.contains('(') && (s.contains('[') || s.contains('\\')))
+        || s.contains("\\f")
+        || s.contains("\\F")
+}
+
+pub fn safe_fancy_replace_all(re: &FancyRegex, s: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    let has_cap_ref = replacement.contains('$');
+    while last <= s.len() {
+        let matched = if has_cap_ref {
+            re.captures_from_pos(s, last).ok().flatten().map(|caps| {
+                let m = caps.get(0).unwrap();
+                let mut rep = String::with_capacity(replacement.len());
+                let mut chars = replacement.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '$' {
+                        if let Some(&d) = chars.peek() {
+                            if d.is_ascii_digit() {
+                                chars.next();
+                                let idx = (d as u8 - b'0') as usize;
+                                if let Some(g) = caps.get(idx) {
+                                    rep.push_str(g.as_str());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    rep.push(c);
+                }
+                (m.start(), m.end(), rep)
+            })
+        } else {
+            re.find_from_pos(s, last)
+                .ok()
+                .flatten()
+                .map(|m| (m.start(), m.end(), replacement.to_string()))
+        };
+        let Some((start, end, rep)) = matched else {
+            break;
+        };
+        out.push_str(&s[last..start]);
+        out.push_str(&rep);
+        if end == start {
+            if let Some(ch) = s[end..].chars().next() {
+                let next = end + ch.len_utf8();
+                out.push_str(&s[end..next]);
+                last = next;
+            } else {
+                last = s.len();
+                break;
+            }
+        } else {
+            last = end;
+        }
+        if last >= s.len() {
+            break;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
 pub fn replace_esc(s: &str, replacement: &str) -> String {
-    esc_regex().replace_all(s, replacement).into_owned()
+    if !may_have_esc(s) {
+        return s.to_string();
+    }
+    if !needs_fancy_esc(s) {
+        return esc_fast_regex().replace_all(s, replacement).into_owned();
+    }
+    safe_fancy_replace_all(esc_regex(), s, replacement)
 }
 
 pub fn is_ja(s: &str) -> bool {

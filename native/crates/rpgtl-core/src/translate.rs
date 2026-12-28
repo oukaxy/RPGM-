@@ -103,6 +103,27 @@ pub struct TunedParams {
     pub delay_ms: u64,
 }
 
+fn auto_tune_from_stats(unique_count: usize, chars: usize, gcfg: &GlobalConfig) -> TunedParams {
+    let avg = if unique_count == 0 {
+        50.0
+    } else {
+        chars as f64 / unique_count as f64
+    };
+    let conc = (gcfg.concurrency.max(6)).min(12) as usize;
+    let base_batch = ((1800.0 / (avg + 20.0)).floor() as usize).clamp(8, 25);
+    let batch_size = if unique_count == 0 {
+        base_batch
+    } else {
+        base_batch.min((unique_count + conc - 1) / conc).max(5)
+    };
+    TunedParams {
+        batch_size,
+        max_chars: 2500,
+        concurrency: conc,
+        delay_ms: 0,
+    }
+}
+
 pub fn auto_tune(todo: &[EntryRecord], gcfg: &GlobalConfig) -> TunedParams {
     let mut seen = HashSet::new();
     let mut chars = 0usize;
@@ -111,24 +132,7 @@ pub fn auto_tune(todo: &[EntryRecord], gcfg: &GlobalConfig) -> TunedParams {
             chars += mask_text(&e.original).text.chars().count();
         }
     }
-    let avg = if seen.is_empty() {
-        50.0
-    } else {
-        chars as f64 / seen.len() as f64
-    };
-    let conc = (gcfg.concurrency.max(6)).min(12) as usize;
-    let base_batch = ((1800.0 / (avg + 20.0)).floor() as usize).clamp(8, 25);
-    let batch_size = if seen.is_empty() {
-        base_batch
-    } else {
-        base_batch.min((seen.len() + conc - 1) / conc).max(5)
-    };
-    TunedParams {
-        batch_size,
-        max_chars: 2500,
-        concurrency: conc,
-        delay_ms: 0,
-    }
+    auto_tune_from_stats(seen.len(), chars, gcfg)
 }
 
 #[derive(Debug, Clone)]
@@ -148,25 +152,13 @@ pub fn estimate_cost(
     pcfg: &ProjectConfig,
     src: &str,
 ) -> CostEstimate {
-    let todo: Vec<EntryRecord> = entries
-        .iter()
-        .filter(|e| matches!(e.status.as_str(), "pending" | "error" | "translating"))
-        .cloned()
-        .collect();
-    let tuned = if gcfg.auto {
-        auto_tune(&todo, gcfg)
-    } else {
-        TunedParams {
-            batch_size: gcfg.batch_size.max(1) as usize,
-            max_chars: gcfg.max_chars.max(200) as usize,
-            concurrency: gcfg.concurrency.clamp(1, 12) as usize,
-            delay_ms: gcfg.delay,
-        }
-    };
     let mut seen = HashSet::new();
     let mut chars = 0usize;
     let mut ja = 0usize;
-    for e in &todo {
+    for e in entries {
+        if !matches!(e.status.as_str(), "pending" | "error" | "translating") {
+            continue;
+        }
         if seen.insert(e.original.as_str()) {
             let n = mask_text(&e.original).text.chars().count();
             chars += n;
@@ -176,6 +168,16 @@ pub fn estimate_cost(
         }
     }
     let items = seen.len();
+    let tuned = if gcfg.auto {
+        auto_tune_from_stats(items, chars, gcfg)
+    } else {
+        TunedParams {
+            batch_size: gcfg.batch_size.max(1) as usize,
+            max_chars: gcfg.max_chars.max(200) as usize,
+            concurrency: gcfg.concurrency.clamp(1, 12) as usize,
+            delay_ms: gcfg.delay,
+        }
+    };
     let batches = if items == 0 {
         0
     } else {

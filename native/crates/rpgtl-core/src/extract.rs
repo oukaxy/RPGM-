@@ -82,8 +82,16 @@ pub fn rb_lit_regex() -> &'static Regex {
 }
 
 pub fn note_tag_regex(tag: &str) -> Regex {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if let Some(re) = guard.get(tag) {
+        return re.clone();
+    }
     let pat = format!(r"(?s)<{}[:：]([\s\S]*?)>", regex::escape(tag));
-    Regex::new(&pat).expect("note_tag regex")
+    let re = Regex::new(&pat).expect("note_tag regex");
+    guard.insert(tag.to_string(), re.clone());
+    re
 }
 
 pub fn is_comment_text(s: &str, src: &str) -> Option<&'static str> {
@@ -149,10 +157,16 @@ pub fn read_multi(list: &[Value], i: usize) -> Option<MultiScript> {
         return None;
     }
     let q = rest.as_bytes()[q_pos] as char;
+    static END_DQ: OnceLock<Regex> = OnceLock::new();
+    static END_SQ: OnceLock<Regex> = OnceLock::new();
     let end_re = if q == '"' {
-        Regex::new(r#"(?s)^((?:[^"\\]|\\[\s\S])*)\x22"#).unwrap()
+        END_DQ
+            .get_or_init(|| Regex::new(r#"(?s)^((?:[^"\\]|\\[\s\S])*)\x22"#).unwrap())
+            .clone()
     } else {
-        Regex::new(r"(?s)^((?:[^'\\]|\\[\s\S])*)'").unwrap()
+        END_SQ
+            .get_or_init(|| Regex::new(r"(?s)^((?:[^'\\]|\\[\s\S])*)'").unwrap())
+            .clone()
     };
     if end_re.is_match(&s[q_pos + 1..]) {
         return None;
@@ -831,26 +845,28 @@ pub fn extract_file_with_stats(
                     }
                 }
                 if let Some(note) = it.get("note").and_then(Value::as_str) {
-                    for tag in NOTE_TAGS {
-                        let re = note_tag_regex(tag);
-                        for (n, cap) in re.captures_iter(note).enumerate() {
-                            let raw = &cap[1];
-                            let lead_len = raw.len() - raw.trim_start().len();
-                            let trail_len = raw.trim_end().len();
-                            let trimmed = raw.trim().replace("\r\n", "\n");
-                            let crlf = raw.contains("\r\n");
-                            ex.add(
-                                vec![json!(i), json!("note"), json!(*tag), json!(n)],
-                                "field",
-                                "note-tag",
-                                &trimmed,
-                                json!({
-                                    "lead": &raw[..lead_len],
-                                    "trail": &raw[trail_len..],
-                                    "crlf": crlf
-                                }),
-                                1,
-                            );
+                    if note.contains('<') {
+                        for tag in NOTE_TAGS {
+                            let re = note_tag_regex(tag);
+                            for (n, cap) in re.captures_iter(note).enumerate() {
+                                let raw = &cap[1];
+                                let lead_len = raw.len() - raw.trim_start().len();
+                                let trail_len = raw.trim_end().len();
+                                let trimmed = raw.trim().replace("\r\n", "\n");
+                                let crlf = raw.contains("\r\n");
+                                ex.add(
+                                    vec![json!(i), json!("note"), json!(*tag), json!(n)],
+                                    "field",
+                                    "note-tag",
+                                    &trimmed,
+                                    json!({
+                                        "lead": &raw[..lead_len],
+                                        "trail": &raw[trail_len..],
+                                        "crlf": crlf
+                                    }),
+                                    1,
+                                );
+                            }
                         }
                     }
                 }
@@ -905,6 +921,9 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
     fn sentence(x: &str) -> bool {
         static RISKY: OnceLock<Regex> = OnceLock::new();
         static WORD: OnceLock<Regex> = OnceLock::new();
+        if x.trim().is_empty() {
+            return false;
+        }
         let stripped = replace_esc(x, "");
         let t = stripped.trim();
         !t.is_empty()
@@ -928,7 +947,9 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
             111..=113
                 | 115
                 | 117..=119
+                | 45
                 | 121..=129
+                | 132..=140
                 | 201..=205
                 | 211..=214
                 | 216..=217
@@ -948,6 +969,14 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
         )
     }
 
+    fn is_asset_path_lit(s: &str) -> bool {
+        let low = s.to_lowercase();
+        low.starts_with("audio/")
+            || low.starts_with("graphics/")
+            || low.starts_with("img/")
+            || low.starts_with("movies/")
+    }
+
     fn walk(v: &Value, key: &str, cmd_code: Option<i64>, base: &str, covered: &HashSet<String>, groups: &mut HashMap<String, GapGroup>) {
         match v {
             Value::String(s) => {
@@ -958,13 +987,35 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                     if code == 355 || code == 655 {
                         for cap in rb_lit_regex().captures_iter(s) {
                             let t = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str().trim();
-                            if !t.is_empty() && sentence(t) && !covered.contains(t) {
+                            if !t.is_empty() && !is_asset_path_lit(t) && sentence(t) && !covered.contains(t) {
                                 note(groups, format!("kode {code} ({})", code_name(code)), t);
                             }
                         }
                         return;
                     }
-                } else if matches!(key, "variables" | "switches" | "name") {
+                } else if matches!(
+                    key,
+                    "variables"
+                        | "switches"
+                        | "name"
+                        | "formula"
+                        | "b64"
+                        | "note"
+                        | "characterName"
+                        | "character_name"
+                        | "battlerName"
+                        | "battler_name"
+                        | "faceName"
+                        | "face_name"
+                        | "tilesetNames"
+                        | "tileset_names"
+                        | "parallaxName"
+                        | "parallax_name"
+                        | "battleback1Name"
+                        | "battleback2Name"
+                        | "battleback1_name"
+                        | "battleback2_name"
+                ) {
                     return;
                 }
                 if sentence(s) {
@@ -993,14 +1044,23 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                     cmd_code
                 };
                 for (k, x) in map {
-                    if !k.starts_with("__") {
-                        let nk = if !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) {
-                            key
-                        } else {
-                            k.as_str()
-                        };
-                        walk(x, nk, next_cmd, base, covered, groups);
+                    if k.starts_with("__") {
+                        continue;
                     }
+                    if next_cmd == Some(101) && k == "parameters" {
+                        if let Some(arr) = x.as_array() {
+                            for p_item in arr.iter().skip(1) {
+                                walk(p_item, k.as_str(), next_cmd, base, covered, groups);
+                            }
+                            continue;
+                        }
+                    }
+                    let nk = if !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) {
+                        key
+                    } else {
+                        k.as_str()
+                    };
+                    walk(x, nk, next_cmd, base, covered, groups);
                 }
             }
             _ => {}

@@ -185,3 +185,14 @@ fn kanji_counter_numerals_and_zh_translatable() {
     assert!(!text::is_translatable("PluginKey_01", "zh"));
 }
 
+#[test]
+fn replace_esc_and_num_diff_never_panic_on_backtrack_inputs() {
+    let nasty = format!("func({}{})", "a".repeat(5000), "s[1]");
+    let _ = rpgtl_core::vocab::replace_esc(&nasty, "");
+    let nested = format!("calc({}\\V[1])", "x(y)".repeat(300));
+    let _ = rpgtl_core::vocab::replace_esc(&nested, "");
+    let long_num = format!("{},000", "1".repeat(500));
+    let _ = text::num_diff(&long_num, &long_num);
+}
+
+

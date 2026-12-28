@@ -5,18 +5,21 @@ use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 
 use crate::config::{cut_max_for, ui_msg, ProjectConfig, CUT_RATIO, LINE_WARN};
-use crate::vocab::{detect_lang, esc_regex, is_ja, replace_esc, ESC_PATTERN};
+use crate::vocab::{
+    detect_lang, esc_regex, is_ja, needs_fancy_esc, replace_esc, safe_fancy_replace_all,
+    ESC_FAST_PATTERN, ESC_PATTERN,
+};
 
 pub trait TextMeasurer: Send + Sync {
     fn measure_px(&self, text: String, font: String, size: f32) -> f32;
 }
 
-pub fn mask_pattern() -> String {
+fn mask_pattern_with(esc_pat: &str) -> String {
     [
         r"\\[A-Za-z]+\[\\[A-Za-z]+\[\d+\]\]",
         r"%\d+\$[sd]",
         r"\\[A-Za-z]+\[[A-Za-z0-9_]{1,12}\]",
-        ESC_PATTERN,
+        esc_pat,
         r"\{[A-Za-z_][A-Za-z0-9_]{0,24}\}",
         r"%[sd]\b",
         r"&(?:nbsp|amp|lt|gt|quot|#\d+);",
@@ -24,9 +27,18 @@ pub fn mask_pattern() -> String {
     .join("|")
 }
 
+pub fn mask_pattern() -> String {
+    mask_pattern_with(ESC_PATTERN)
+}
+
 pub fn mask_regex() -> &'static FancyRegex {
     static RE: OnceLock<FancyRegex> = OnceLock::new();
     RE.get_or_init(|| FancyRegex::new(&mask_pattern()).expect("MASK regex must compile"))
+}
+
+fn mask_fast_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(&mask_pattern_with(ESC_FAST_PATTERN)).expect("MASK_FAST regex must compile"))
 }
 
 fn esc_lead_regex() -> &'static FancyRegex {
@@ -37,11 +49,27 @@ fn esc_lead_regex() -> &'static FancyRegex {
     })
 }
 
+fn esc_lead_fast_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let pat = format!(r"^(?:\s*(?:{}))+\s*", mask_pattern_with(ESC_FAST_PATTERN));
+        Regex::new(&pat).expect("ESC_LEAD_FAST regex must compile")
+    })
+}
+
 fn esc_trail_regex() -> &'static FancyRegex {
     static RE: OnceLock<FancyRegex> = OnceLock::new();
     RE.get_or_init(|| {
         let pat = format!(r"(?:\s*(?:{}))+\s*$", mask_pattern());
         FancyRegex::new(&pat).expect("ESC_TRAIL regex must compile")
+    })
+}
+
+fn esc_trail_fast_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let pat = format!(r"(?:\s*(?:{}))+\s*$", mask_pattern_with(ESC_FAST_PATTERN));
+        Regex::new(&pat).expect("ESC_TRAIL_FAST regex must compile")
     })
 }
 
@@ -54,9 +82,62 @@ pub struct MaskedText {
 }
 
 pub fn mask_text(text: &str) -> MaskedText {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'<' | b'%' | b'{' | b'$' | b'[' | b'&'))
+        && !text.contains(['¥', '￥'])
+    {
+        return MaskedText {
+            text: text.to_string(),
+            tokens: Vec::new(),
+            lead: String::new(),
+            trail: String::new(),
+        };
+    }
+
     let mut lead = String::new();
     let mut trail = String::new();
     let mut core = text;
+    let use_fancy = needs_fancy_esc(text);
+
+    if !use_fancy {
+        if let Some(m) = esc_lead_fast_regex().find(core) {
+            if m.start() == 0 {
+                lead = m.as_str().to_string();
+                core = &core[m.end()..];
+            }
+        }
+        if let Some(m) = esc_trail_fast_regex().find(core) {
+            if m.end() == core.len() {
+                trail = m.as_str().to_string();
+                core = &core[..m.start()];
+            }
+        }
+        if core.trim().is_empty() {
+            lead.clear();
+            trail.clear();
+            core = text;
+        }
+        let mut tokens = Vec::new();
+        let mut out = String::with_capacity(core.len());
+        let mut last = 0;
+        for m in mask_fast_regex().find_iter(core) {
+            out.push_str(&core[last..m.start()]);
+            let idx = tokens.len();
+            tokens.push(m.as_str().to_string());
+            out.push('⟦');
+            out.push_str(&idx.to_string());
+            out.push('⟧');
+            last = m.end();
+        }
+        out.push_str(&core[last..]);
+        return MaskedText {
+            text: out,
+            tokens,
+            lead,
+            trail,
+        };
+    }
 
     if let Ok(Some(m)) = esc_lead_regex().find(core) {
         if m.start() == 0 {
@@ -639,14 +720,16 @@ fn num_vals(x: &str, kanji: bool) -> Vec<String> {
             }
         })
         .collect();
-    let t = THOUS
-        .get_or_init(|| FancyRegex::new(r"(\d)[.,](?=\d{3}(?!\d))").unwrap())
-        .replace_all(&fullwidth_norm, "$1")
-        .into_owned();
-    let t = DEC_COMMA
-        .get_or_init(|| FancyRegex::new(r"(\d),(\d{1,2})(?!\d)").unwrap())
-        .replace_all(&t, "$1.$2")
-        .into_owned();
+    let t = safe_fancy_replace_all(
+        THOUS.get_or_init(|| FancyRegex::new(r"(\d)[.,](?=\d{3}(?!\d))").unwrap()),
+        &fullwidth_norm,
+        "$1",
+    );
+    let t = safe_fancy_replace_all(
+        DEC_COMMA.get_or_init(|| FancyRegex::new(r"(\d),(\d{1,2})(?!\d)").unwrap()),
+        &t,
+        "$1.$2",
+    );
     let man_re = MAN_COMB.get_or_init(|| FancyRegex::new(r"(\d+)万(\d{1,4})(?!\d)").unwrap());
     let mut t_man = String::with_capacity(t.len());
     let mut last = 0;
