@@ -483,7 +483,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn begin_import(&self, src: &str, allow_text: &str) -> ImportSession<'_> {
+    pub fn begin_import(&self, src: &str, allow_text: &str) -> ImportSession {
         let id = format!("p{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let allow = parse_allow(allow_text);
         let default_cfg = self.load_global_config().map(|g| g.defaults).unwrap_or_default();
@@ -492,7 +492,7 @@ impl Storage {
             pcfg.plugin_allow = allow_text.to_string();
         }
         ImportSession {
-            storage: self,
+            storage: self.clone(),
             id,
             src: src.to_string(),
             allow,
@@ -1343,8 +1343,8 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRecord> {
     })
 }
 
-pub struct ImportSession<'a> {
-    storage: &'a Storage,
+pub struct ImportSession {
+    storage: Storage,
     id: String,
     src: String,
     allow: PluginAllow,
@@ -1364,7 +1364,15 @@ pub struct ImportSession<'a> {
     initialized: bool,
 }
 
-impl<'a> ImportSession<'a> {
+impl ImportSession {
+    pub fn files_count(&self) -> usize {
+        self.files_count
+    }
+
+    pub fn total_entries(&self) -> usize {
+        self.total_entries
+    }
+
     fn ensure_project_row(&mut self) -> Result<(), RpgtlError> {
         if !self.initialized {
             self.storage.insert_project_meta_stub(&self.id, &self.pcfg)?;

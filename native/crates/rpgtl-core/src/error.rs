@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, uniffi::Error)]
 pub enum RpgtlError {
     #[error("I/O error: {0}")]
     Io(String),
