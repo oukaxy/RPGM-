@@ -76,6 +76,12 @@ pub fn normalize_data_path(p: &str) -> Option<String> {
     Some(format!("{www}data/{}", parts[idx + 1]))
 }
 
+pub fn is_lang_path(path: &str) -> bool {
+    let low = path.replace('\\', "/").to_lowercase();
+    let trimmed = low.strip_prefix("./").unwrap_or(&low);
+    trimmed.starts_with("languages/") && trimmed.ends_with(".json")
+}
+
 pub fn rb_lit_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'"#).unwrap())
@@ -728,7 +734,42 @@ pub fn extract_file_with_stats(
     };
 
     static MAP_RE: OnceLock<Regex> = OnceLock::new();
-    if base == "System" {
+    if is_lang_path(path) {
+        fn walk_lang(ex: &mut Extractor<'_>, v: &Value, p: Vec<Value>, cat: &str) {
+            match v {
+                Value::String(s) => ex.add(p, "field", cat, s, json!({}), 1),
+                Value::Array(arr) => {
+                    for (i, x) in arr.iter().enumerate() {
+                        let mut np = p.clone();
+                        np.push(json!(i));
+                        walk_lang(ex, x, np, cat);
+                    }
+                }
+                Value::Object(map) => {
+                    for (k, x) in map {
+                        let mut np = p.clone();
+                        np.push(json!(k));
+                        walk_lang(ex, x, np, cat);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match json_val {
+            Value::Array(_) => walk_lang(&mut ex, json_val, Vec::new(), "lang:umum"),
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let cat = if v.is_string() {
+                        "lang:umum".to_string()
+                    } else {
+                        format!("lang:{k}")
+                    };
+                    walk_lang(&mut ex, v, vec![json!(k)], &cat);
+                }
+            }
+            _ => {}
+        }
+    } else if base == "System" {
         for k in ["gameTitle", "currencyUnit", "game_title", "currency_unit"] {
             if let Some(s) = json_val.get(k).and_then(Value::as_str) {
                 ex.add(vec![json!(k)], "field", "system", s, json!({}), 1);
@@ -916,6 +957,9 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
         .strip_suffix(".json")
         .or_else(|| file_name.strip_suffix(".rvdata2"))
         .unwrap_or(file_name);
+    if base.eq_ignore_ascii_case("TrpParticles") {
+        return Vec::new();
+    }
     let mut groups: HashMap<String, GapGroup> = HashMap::new();
 
     fn sentence(x: &str) -> bool {
@@ -975,6 +1019,7 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
             || low.starts_with("graphics/")
             || low.starts_with("img/")
             || low.starts_with("movies/")
+            || low.starts_with("fonts/")
     }
 
     fn walk(v: &Value, key: &str, cmd_code: Option<i64>, base: &str, covered: &HashSet<String>, groups: &mut HashMap<String, GapGroup>) {

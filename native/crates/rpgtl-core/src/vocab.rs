@@ -35,7 +35,7 @@ fn vocab() -> &'static VocabSets {
 pub const ESC_PATTERN: &str = concat!(
     r"\\[A-Za-z]{1,12}<[^>\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]*>",
     r"|\\[Ff][RrIiBb](?![A-Za-z])",
-    r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>\\])",
+    r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>#\\])",
     r"|</?[A-Za-z][ -;=?-~]{0,40}>",
     r"|\b[A-Za-z_][A-Za-z0-9_]*\((?=[^)\n]{0,240}(?:\[\d+\]|\\[A-Za-z]+\[))(?:[^()\n]+|\([^()\n]*\))*\)",
     r"|\b[sv]\[\d+\]",
@@ -55,7 +55,7 @@ pub fn esc_regex() -> &'static FancyRegex {
 
 pub const ESC_FAST_PATTERN: &str = concat!(
     r"\\[A-Za-z]{1,12}<[^>\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]*>",
-    r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>\\])",
+    r"|\\(?:[A-Za-z]+\[(?:\d+|#[0-9A-Fa-f]{3,8}|[0-9A-Fa-f]{6}|auto)\]|[A-Za-z]|[{}.|!^$<>#\\])",
     r"|</?[A-Za-z][ -;=?-~]{0,40}>",
     r"|\b[sv]\[\d+\]",
     r"|\$game[A-Za-z]+(?:\.[A-Za-z0-9_]+|\[[^\]\n]*\])*",

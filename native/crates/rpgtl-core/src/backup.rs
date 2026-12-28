@@ -86,11 +86,6 @@ fn read_and_validate_manifest(zip_path: &Path) -> Result<(ZipStreamReader<File>,
     if m.version > BACKUP_VERSION {
         return Err(RpgtlError::Backup(ui_msg::BACKUP_NEW.to_string()));
     }
-    if m.project.get("langFile").and_then(Value::as_bool) == Some(true) {
-        return Err(RpgtlError::UnsupportedBackup(
-            "Cadangan berjenis File bahasa JSON belum didukung di Fase 1".to_string(),
-        ));
-    }
     Ok((zr, m))
 }
 

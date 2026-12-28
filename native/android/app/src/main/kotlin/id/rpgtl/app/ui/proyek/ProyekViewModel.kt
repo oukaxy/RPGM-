@@ -207,6 +207,63 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun importLangFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val src = _state.value.srcLang
+        _state.update {
+            it.copy(
+                busy = true,
+                progressMsg = "Membaca file bahasa...",
+                progressCur = 0,
+                progressTotal = uris.size,
+                error = null,
+                message = null,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val sess = app.engine.beginImportLang(src)
+                val total = uris.size.coerceAtLeast(1)
+                uris.forEachIndexed { idx, uri ->
+                    val name = app.safHelper.queryFileName(uri)
+                    _state.update {
+                        it.copy(
+                            progressMsg = "Membaca $name (${idx + 1}/$total)",
+                            progressCur = idx + 1,
+                            progressTotal = total,
+                        )
+                    }
+                    app.safHelper.openSeekableOrStage(uri).use { staged ->
+                        when (staged) {
+                            is StagedInput.Fd -> {
+                                staged.markTransferred()
+                                sess.addFileFd(name, staged.fd)
+                            }
+                            is StagedInput.TempFile -> {
+                                sess.addFileBytes(name, staged.file.readBytes())
+                            }
+                        }
+                    }
+                }
+                val detail = sess.finish(importListener())
+                app.activeProjectIdFlow.value = detail.id
+                detail
+            }.onSuccess { detail ->
+                val list = app.engine.listProjects()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        projects = list,
+                        activeDetail = detail,
+                        message = "Berhasil impor File bahasa: ${detail.total} teks (${detail.files} file)",
+                    )
+                }
+            }.onFailure { t ->
+                _state.update { it.copy(busy = false, error = t.userMessage()) }
+            }
+        }
+    }
+
     fun exportBackup(dstUri: Uri) {
         val detail = _state.value.activeDetail ?: return
         _state.update { it.copy(busy = true, progressMsg = "Membuat cadangan...", error = null, message = null) }

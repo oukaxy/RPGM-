@@ -62,6 +62,7 @@ fn build_patch_and_diff_guard_match_app_js_golden_fixture() {
             notes: vec![],
             allow: Some(allow.clone()),
             src: "ja".to_string(),
+            bom: Default::default(),
         },
     );
 
@@ -113,6 +114,7 @@ fn build_patch_wordwrap_and_mismatch_resilience_and_vx_ace_rgss3a_export() {
             notes: vec![],
             allow: Some(allow.clone()),
             src: "ja".to_string(),
+            bom: Default::default(),
         },
     );
     assert!(res.ok, "problems: {:?}", res.problems);
@@ -163,6 +165,7 @@ fn build_patch_wordwrap_and_mismatch_resilience_and_vx_ace_rgss3a_export() {
             notes: vec![],
             allow: None,
             src: "ja".to_string(),
+            bom: Default::default(),
         },
     );
     assert!(ace_res.ok, "ace patch failed: {:?}", ace_res.problems);
@@ -179,3 +182,80 @@ fn build_patch_wordwrap_and_mismatch_resilience_and_vx_ace_rgss3a_export() {
     let view_back = marshal_to_view(&decrypted).unwrap();
     assert_eq!(view_back["game_title"], "Game Terjemahan");
 }
+
+#[test]
+fn lang_file_import_export_preserves_indent_crlf_bom_and_diff_guard() {
+    use rpgtl_core::storage::Storage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = Storage::open(&dir.path().join("rpgtl.db"), &dir.path().join("cache")).unwrap();
+
+    // Intentional non-alphabetical key order ("Zebra" before "Alpha"), 4-space indent, CRLF, leading UTF-8 BOM.
+    let raw_nested = "\u{feff}{\r\n    \"Zebra\": \"Hello world\",\r\n    \"Actors\": {\r\n        \"Liz\": {\r\n            \"profile\": \"A young mage.\"\r\n        }\r\n    },\r\n    \"Alpha\": \"Start game\"\r\n}";
+    let mut sess = st.begin_import_lang("en");
+    sess.add_file_bytes("en.json", raw_nested.as_bytes()).unwrap();
+    let meta = sess.finish().unwrap();
+
+    assert_eq!(meta.engine, "File bahasa");
+    assert!(meta.lang_file);
+    assert_eq!(meta.bom.get("languages/en.json").copied(), Some(true));
+    assert!(meta.gaps.is_empty(), "expected no gaps for lang file, got {:?}", meta.gaps);
+    assert!(meta.param_note.is_empty(), "expected empty param_note, got {}", meta.param_note);
+    assert!(meta.counts.contains_key("lang:umum"), "counts={:?}", meta.counts);
+    assert!(meta.counts.contains_key("lang:Actors"), "counts={:?}", meta.counts);
+
+    let orig_files: Vec<PatchFile> = st
+        .orig_files_for_project(&meta.id)
+        .unwrap()
+        .into_iter()
+        .map(|(path, text)| PatchFile { path, text })
+        .collect();
+    let entries: Vec<PatchEntry> = st
+        .entries_for_project(&meta.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            let tr = if e.original == "A young mage." {
+                "Seorang penyihir muda.".to_string()
+            } else {
+                e.original.clone()
+            };
+            PatchEntry {
+                file: e.file.clone(),
+                path: e.path(),
+                kind: e.kind(),
+                category: e.category.clone(),
+                original: e.original.clone(),
+                translation: tr,
+                status: "done".to_string(),
+                meta: e.meta(),
+            }
+        })
+        .collect();
+
+    let res = build_patch(
+        &orig_files,
+        &entries,
+        &PatchBuildOptions {
+            model: "test".to_string(),
+            wrap: None,
+            notes: vec![],
+            allow: None,
+            src: "en".to_string(),
+            bom: meta.bom.clone(),
+        },
+    );
+    assert!(res.ok, "lang patch failed: {:?}", res.problems);
+    assert_eq!(res.files.len(), 1);
+    let (fname, bytes) = &res.files[0];
+    assert_eq!(fname, "languages/en.json");
+    assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "expected UTF-8 BOM prefix");
+    let text = std::str::from_utf8(&bytes[3..]).unwrap();
+    assert!(text.contains("\r\n"), "expected CRLF preserved");
+    assert!(text.contains("\r\n    \"Zebra\": \"Hello world\","), "expected 4-space indent preserved:\n{text}");
+    assert!(text.contains("            \"profile\": \"Seorang penyihir muda.\""), "expected nested translation:\n{text}");
+    let z_pos = text.find("\"Zebra\"").unwrap();
+    let a_pos = text.find("\"Alpha\"").unwrap();
+    assert!(z_pos < a_pos, "expected key order preserved:\n{text}");
+}
+

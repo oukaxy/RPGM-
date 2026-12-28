@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::diff_guard::diff_guard;
 use crate::error::RpgtlError;
-use crate::extract::{is_cmd, note_tag_regex, rb_lit_regex, read_multi, read_run, RunPiece, VarRun};
+use crate::extract::{is_cmd, is_lang_path, note_tag_regex, rb_lit_regex, read_multi, read_run, RunPiece, VarRun};
 use crate::marshal::{marshal_to_view, view_to_marshal};
 use crate::plugins::{build_plugins_js, parse_plugins_js, set_deep, PluginAllow};
 use crate::rgss3a::{rebuild_rgss3a, RgssRebuildReport};
@@ -67,6 +67,7 @@ pub struct PatchBuildOptions<'a> {
     pub notes: Vec<String>,
     pub allow: Option<PluginAllow>,
     pub src: String,
+    pub bom: HashMap<String, bool>,
 }
 
 pub struct PatchBuildResult {
@@ -786,6 +787,38 @@ pub fn fix_ace_cmds(v: &mut Value) {
     }
 }
 
+fn fmt_lang(work: &Value, orig: &str) -> String {
+    static IND_RE: OnceLock<Regex> = OnceLock::new();
+    let indent_str = IND_RE
+        .get_or_init(|| Regex::new(r"\n([ \t]+)\S").unwrap())
+        .captures(orig)
+        .map(|cap| {
+            let ws = &cap[1];
+            if ws.starts_with('\t') {
+                "\t".to_string()
+            } else {
+                " ".repeat(ws.len().min(10))
+            }
+        });
+    let s = if let Some(ref ind) = indent_str {
+        let mut buf = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(ind.as_bytes());
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+        if work.serialize(&mut ser).is_ok() {
+            String::from_utf8(buf).unwrap_or_else(|_| serde_json::to_string(work).unwrap_or_default())
+        } else {
+            serde_json::to_string(work).unwrap_or_default()
+        }
+    } else {
+        serde_json::to_string(work).unwrap_or_default()
+    };
+    if orig.contains("\r\n") {
+        s.replace('\n', "\r\n")
+    } else {
+        s
+    }
+}
+
 pub fn build_patch(
     files: &[PatchFile],
     entries: &[PatchEntry],
@@ -864,8 +897,11 @@ pub fn build_patch(
             continue;
         }
 
+        let is_lang = is_lang_path(&f.path);
         let text = if let Some(ref pjs) = pj {
             build_plugins_js(pjs, &work)
+        } else if is_lang {
+            fmt_lang(&work, &f.text)
         } else {
             serde_json::to_string(&work).unwrap_or_default()
         };
@@ -903,7 +939,16 @@ pub fn build_patch(
             problems.extend(pr);
             continue;
         }
-        let data = rv_bytes.unwrap_or_else(|| text.into_bytes());
+        let data = rv_bytes.unwrap_or_else(|| {
+            if is_lang && opts.bom.get(&f.path).copied().unwrap_or(false) {
+                let mut out_b = Vec::with_capacity(3 + text.len());
+                out_b.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out_b.extend_from_slice(text.as_bytes());
+                out_b
+            } else {
+                text.into_bytes()
+            }
+        });
         out.push((f.path.clone(), data));
         stat.files += 1;
         stat.applied += use_es.len();

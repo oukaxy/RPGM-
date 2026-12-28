@@ -164,6 +164,17 @@ class SafHelper(
         }
     }
 
+    fun queryFileName(uri: Uri): String {
+        val projection = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+        val found = runCatching {
+            resolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()?.trim()
+        if (!found.isNullOrEmpty()) return found
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "bahasa.json"
+    }
+
     private fun queryDisplayName(treeUri: Uri, docId: String): String? {
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
         val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)

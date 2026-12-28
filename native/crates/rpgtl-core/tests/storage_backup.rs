@@ -230,31 +230,24 @@ fn backup_v1_roundtrip_isolation_collision_and_rejections() {
     assert_eq!(st.load_project_config(&pa.id).unwrap().glossary, "村A = Desa A");
     assert_eq!(st.load_project_config(&pb.id).unwrap().glossary, "村B = Desa B");
 
-    // Reject langFile: true backup cleanly
+    // langFile: true backup roundtrip preserves engine, lang_file flag, and BOM metadata
     let lang_zip = dir.path().join("lang_backup.zip");
-    let lang_manifest = json!({
-        "app": "rpgtl-backup",
-        "version": 1,
-        "date": "2026-12-28T00:00:00Z",
-        "project": { "id": "plang1", "engine": "MZ", "src": "en", "tgt": "id", "langFile": true },
-        "entries": 0,
-        "done": 0,
-        "settings": {},
-        "orig": []
-    });
-    write_zip_to_file(
-        &lang_zip,
-        &[
-            ("manifest.json".to_string(), lang_manifest.to_string().into_bytes()),
-            ("entries.json".to_string(), b"[]".to_vec()),
-        ],
-        true,
-    )
-    .unwrap();
-    assert!(matches!(
-        preview_restore_v1(&st, &lang_zip),
-        Err(RpgtlError::UnsupportedBackup(_))
-    ));
+    let mut sl = st.begin_import_lang("en");
+    let lang_bytes = b"\xEF\xBB\xBF{\r\n    \"Actors\": {\r\n        \"name\": \"Liz\"\r\n    }\r\n}";
+    sl.add_file_bytes("en.json", lang_bytes).unwrap();
+    let pl = sl.finish().unwrap();
+    assert!(pl.lang_file);
+    assert_eq!(pl.bom.get("languages/en.json").copied(), Some(true));
+    build_backup_v1(&st, &pl.id, &lang_zip).unwrap();
+
+    let lang_prev = preview_restore_v1(&st, &lang_zip).unwrap();
+    assert!(lang_prev.already_exists);
+    assert_eq!(lang_prev.engine, "File bahasa");
+    let lang_restored = restore_backup_v1(&st, &lang_zip, true).unwrap();
+    assert!(lang_restored.project.lang_file);
+    assert_eq!(lang_restored.project.bom.get("languages/en.json").copied(), Some(true));
+    assert_eq!(st.get_project(&pl.id).unwrap().engine, "File bahasa");
+    assert_eq!(st.load_project_config(&pb.id).unwrap().glossary, "村B = Desa B");
 
     // Reject BAD_PATH in orig
     let bad_zip = dir.path().join("bad_backup.zip");

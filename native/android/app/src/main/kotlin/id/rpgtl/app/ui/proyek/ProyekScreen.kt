@@ -82,6 +82,9 @@ fun ProyekScreen(
     val rgssPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importRgss3a)
     }
+    val langPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.importLangFiles(uris)
+    }
     val backupSavePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         uri?.let(vm::exportBackup)
     }
@@ -206,6 +209,15 @@ fun ProyekScreen(
                     Text("Game.rgss3a", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
+            OutlinedButton(
+                onClick = { langPicker.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                enabled = !state.busy,
+                shape = ControlShape,
+                contentPadding = CompactButtonPadding,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            ) {
+                Text("Impor File Bahasa (.json)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
         }
 
         // Project List
@@ -261,7 +273,7 @@ fun ProyekScreen(
             SectionCard {
                 Text("Belum ada proyek", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
                 Text(
-                    "Impor folder game MV/MZ/VX Ace, file ZIP, Game.rgss3a, atau pulihkan cadangan.",
+                    "Impor folder game MV/MZ/VX Ace, file ZIP, Game.rgss3a, file bahasa .json, atau pulihkan cadangan.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

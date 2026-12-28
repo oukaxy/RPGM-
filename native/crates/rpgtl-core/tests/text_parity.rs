@@ -193,6 +193,12 @@ fn replace_esc_and_num_diff_never_panic_on_backtrack_inputs() {
     let _ = rpgtl_core::vocab::replace_esc(&nested, "");
     let long_num = format!("{},000", "1".repeat(500));
     let _ = text::num_diff(&long_num, &long_num);
+    let m_lead = text::mask_text(r"\#Dahulu kala");
+    assert_eq!(m_lead.lead, r"\#", "expected leading \\# stripped to lead, got {m_lead:?}");
+    assert_eq!(m_lead.text, "Dahulu kala");
+    let m_mid = text::mask_text(r"Bab 1: \#Dahulu kala");
+    assert!(m_mid.tokens.iter().any(|t| t == r"\#"), "expected inline \\# token, got {m_mid:?}");
+    assert_eq!(text::unmask_full(&m_mid.text, &m_mid), (true, r"Bab 1: \#Dahulu kala".to_string()));
 }
 
 

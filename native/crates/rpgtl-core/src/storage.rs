@@ -76,6 +76,10 @@ pub struct ProjectMeta {
     #[serde(default)]
     pub key_skipped: u32,
     #[serde(default)]
+    pub lang_file: bool,
+    #[serde(default)]
+    pub bom: HashMap<String, bool>,
+    #[serde(default)]
     pub updated_at: i64,
 }
 
@@ -455,6 +459,8 @@ impl Storage {
                 counts: HashMap::new(),
                 total: 0,
                 key_skipped: 0,
+                lang_file: false,
+                bom: HashMap::new(),
                 updated_at: r.get(2)?,
             });
             Ok(ProjectSummary {
@@ -512,10 +518,19 @@ impl Storage {
             key_skipped: 0,
             counts: HashMap::new(),
             broken: Vec::new(),
+            lang_file: false,
+            bom: HashMap::new(),
             files_count: 0,
             total_entries: 0,
             initialized: false,
         }
+    }
+
+    pub fn begin_import_lang(&self, src: &str) -> ImportSession {
+        let mut sess = self.begin_import(src, "");
+        sess.lang_file = true;
+        sess.engine_hint = Some("File bahasa".to_string());
+        sess
     }
 
     pub fn entries_for_project(&self, project_id: &str) -> Result<Vec<EntryRecord>, RpgtlError> {
@@ -1595,6 +1610,8 @@ impl Storage {
             counts: HashMap::new(),
             total: 0,
             key_skipped: 0,
+            lang_file: false,
+            bom: HashMap::new(),
             updated_at: now_ms(),
         };
         let conn = self.conn.lock().unwrap();
@@ -1677,6 +1694,8 @@ pub struct ImportSession {
     key_skipped: u32,
     counts: HashMap<String, usize>,
     broken: Vec<String>,
+    lang_file: bool,
+    bom: HashMap<String, bool>,
     files_count: usize,
     total_entries: usize,
     initialized: bool,
@@ -1700,6 +1719,16 @@ impl ImportSession {
     }
 
     fn ingest_json(&mut self, norm_path: &str, json_val: &Value, raw_text: &str) -> Result<(), RpgtlError> {
+        self.ingest_json_ex(norm_path, json_val, raw_text, true)
+    }
+
+    fn ingest_json_ex(
+        &mut self,
+        norm_path: &str,
+        json_val: &Value,
+        raw_text: &str,
+        run_gaps: bool,
+    ) -> Result<(), RpgtlError> {
         self.ensure_project_row()?;
         let opts = ExtractOptions {
             src: self.src.clone(),
@@ -1717,14 +1746,16 @@ impl ImportSession {
         let mut covered = HashSet::new();
         for e in &extracted {
             *self.counts.entry(e.category.clone()).or_insert(0) += 1;
-            for line in e.original.split('\n') {
-                covered.insert(line.trim().to_string());
-            }
-            if let Some(sp) = e.meta.get("speaker").and_then(Value::as_str) {
-                covered.insert(sp.trim().to_string());
+            if run_gaps {
+                for line in e.original.split('\n') {
+                    covered.insert(line.trim().to_string());
+                }
+                if let Some(sp) = e.meta.get("speaker").and_then(Value::as_str) {
+                    covered.insert(sp.trim().to_string());
+                }
             }
         }
-        if json_val.is_object() || json_val.is_array() {
+        if run_gaps && (json_val.is_object() || json_val.is_array()) {
             for (k, g) in scan_gaps(norm_path, json_val, &covered) {
                 let entry = self.gaps.entry(k).or_default();
                 entry.n += g.n;
@@ -1774,7 +1805,38 @@ impl ImportSession {
         Ok(())
     }
 
+    pub fn add_lang_file_bytes(&mut self, file_name: &str, data: &[u8]) -> Result<(), RpgtlError> {
+        let base = file_name
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("bahasa.json");
+        let safe = base.replace(['/', '\\'], "_");
+        let path = format!("languages/{safe}");
+        let has_bom = data.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let txt = match std::str::from_utf8(data) {
+            Ok(s) => s,
+            Err(_) => {
+                self.broken.push(safe);
+                return Ok(());
+            }
+        };
+        let clean = txt.strip_prefix('\u{feff}').unwrap_or(txt);
+        match serde_json::from_str::<Value>(clean) {
+            Ok(v) if v.is_object() || v.is_array() => {
+                if has_bom {
+                    self.bom.insert(path.clone(), true);
+                }
+                self.ingest_json_ex(&path, &v, clean, false)?;
+            }
+            _ => self.broken.push(safe),
+        }
+        Ok(())
+    }
+
     pub fn add_file_bytes(&mut self, rel_path: &str, data: &[u8]) -> Result<(), RpgtlError> {
+        if self.lang_file {
+            return self.add_lang_file_bytes(rel_path, data);
+        }
         let fixed = rel_path.replace('\\', "/");
         let low = fixed.to_lowercase();
         if low.ends_with("js/rmmz_core.js") {
@@ -1899,35 +1961,46 @@ impl ImportSession {
             if self.initialized {
                 let _ = self.storage.delete_project(&self.id);
             }
-            return Err(RpgtlError::InvalidInput(ui_msg::NO_DATA.to_string()));
+            let msg = if self.lang_file {
+                "Tidak ada file bahasa JSON yang valid".to_string()
+            } else {
+                ui_msg::NO_DATA.to_string()
+            };
+            return Err(RpgtlError::InvalidInput(msg));
         }
 
         let mut msg_plugins = Vec::new();
         let mut plugins_seen = false;
         let mut param_note = String::new();
-        if let Some(ref raw) = self.plugins_raw.clone() {
-            msg_plugins = detect_message_plugins(raw);
-            plugins_seen = true;
-            if !self.allow.param.is_empty() || self.allow.auto {
-                if let Some(pj) = parse_plugins_js(raw) {
-                    let ppath = self.plugins_path.clone().unwrap_or_else(|| "js/plugins.js".to_string());
-                    self.ingest_json(&ppath, &pj.arr, raw)?;
-                } else {
-                    param_note = "js/plugins.js tidak bisa dibaca (bukan array JSON murni), parameter plugin dilewati".to_string();
+        if !self.lang_file {
+            if let Some(ref raw) = self.plugins_raw.clone() {
+                msg_plugins = detect_message_plugins(raw);
+                plugins_seen = true;
+                if !self.allow.param.is_empty() || self.allow.auto {
+                    if let Some(pj) = parse_plugins_js(raw) {
+                        let ppath = self.plugins_path.clone().unwrap_or_else(|| "js/plugins.js".to_string());
+                        self.ingest_json(&ppath, &pj.arr, raw)?;
+                    } else {
+                        param_note = "js/plugins.js tidak bisa dibaca (bukan array JSON murni), parameter plugin dilewati".to_string();
+                    }
                 }
+            } else if !self.allow.param.is_empty() || self.allow.auto {
+                param_note = "js/plugins.js tidak ikut dipilih, parameter plugin dilewati".to_string();
             }
-        } else if !self.allow.param.is_empty() || self.allow.auto {
-            param_note = "js/plugins.js tidak ikut dipilih, parameter plugin dilewati".to_string();
         }
 
-        let engine = self.engine_hint.unwrap_or_else(|| {
-            if let Some(ref s) = self.sys_json {
-                if s.get("advanced").is_some() || s.get("itemCategories").is_some() {
-                    return "MZ".to_string();
+        let engine = if self.lang_file {
+            "File bahasa".to_string()
+        } else {
+            self.engine_hint.unwrap_or_else(|| {
+                if let Some(ref s) = self.sys_json {
+                    if s.get("advanced").is_some() || s.get("itemCategories").is_some() {
+                        return "MZ".to_string();
+                    }
                 }
-            }
-            "MV".to_string()
-        });
+                "MV".to_string()
+            })
+        };
 
         let mut gaps_sorted: Vec<(String, GapGroup)> = self.gaps.into_iter().collect();
         gaps_sorted.sort_by(|a, b| b.1.n.cmp(&a.1.n));
@@ -1951,6 +2024,8 @@ impl ImportSession {
             counts: self.counts,
             total: self.total_entries,
             key_skipped: self.key_skipped,
+            lang_file: self.lang_file,
+            bom: self.bom,
             updated_at: now_ms(),
         };
 

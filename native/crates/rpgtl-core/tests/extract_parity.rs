@@ -142,6 +142,7 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
                         {"code": 250, "indent": 0, "parameters": [{"name": "sound effect click button", "pan": 0, "pitch": 100, "volume": 90}]},
                         {"code": 320, "indent": 0, "parameters": [1, "Hero Name Changed"]},
                         {"code": 355, "indent": 0, "parameters": ["play_voice(\"Audio/VOICE/970701a02\")"]},
+                        {"code": 355, "indent": 0, "parameters": ["Graphics.loadFont(\"fonts/Amarante-Regular.ttf\")"]},
                         {"code": 356, "indent": 0, "parameters": ["CustomText Show hello world"]},
                         {"code": 0, "indent": 0, "parameters": []}
                     ]
@@ -165,11 +166,13 @@ fn scan_gaps_ignores_non_text_control_and_media_codes() {
     assert!(!labels.iter().any(|l| l.starts_with("kode 231 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 241 ")), "got {labels:?}");
     assert!(!labels.iter().any(|l| l.starts_with("kode 250 ")), "got {labels:?}");
-    assert!(!labels.iter().any(|l| l.starts_with("kode 355 ")), "expected Audio path ignored, got {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("kode 355 ")), "expected Audio/fonts path ignored, got {labels:?}");
     assert!(!labels.iter().any(|l| l.ends_with(".encryptionKey") || l.ends_with(".formula") || l.ends_with(".b64") || l.ends_with(".note") || l.ends_with(".characterName") || l.ends_with(".battler_name")), "got {labels:?}");
     let g101 = gaps.iter().find(|(k, _)| k.starts_with("kode 101 "));
     assert!(g101.is_some() && g101.unwrap().1.n == 1 && g101.unwrap().1.samples[0].contains("Hero Speaker"), "got {g101:?}");
     assert!(labels.iter().any(|l| l.starts_with("kode 320 ")), "expected 320 name change kept, got {labels:?}");
     assert!(labels.iter().any(|l| l.starts_with("kode 356 ")), "expected 356 plugin command kept, got {labels:?}");
+    let trp = serde_json::json!([null, {"name": "Particle emitter description text"}]);
+    assert!(scan_gaps("data/TrpParticles.json", &trp, &HashSet::new()).is_empty());
 }
 

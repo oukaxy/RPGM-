@@ -796,6 +796,7 @@ fn build_project_patch<'a>(
         } else {
             meta.src
         },
+        bom: meta.bom,
     };
     Ok(build_patch(&files, &entries, &opts))
 }
@@ -946,6 +947,14 @@ impl RpgtlEngine {
 
     pub fn begin_import(&self, src: String, allow_text: String) -> Result<Arc<ImportSessionHandle>, RpgtlError> {
         let sess = self.storage.begin_import(&src, &allow_text);
+        Ok(Arc::new(ImportSessionHandle {
+            storage: self.storage.clone(),
+            session: Mutex::new(Some(sess)),
+        }))
+    }
+
+    pub fn begin_import_lang(&self, src: String) -> Result<Arc<ImportSessionHandle>, RpgtlError> {
+        let sess = self.storage.begin_import_lang(&src);
         Ok(Arc::new(ImportSessionHandle {
             storage: self.storage.clone(),
             session: Mutex::new(Some(sess)),
