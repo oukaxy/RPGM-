@@ -17,7 +17,7 @@ pub fn mask_pattern() -> String {
         r"%\d+\$[sd]",
         r"\\[A-Za-z]+\[[A-Za-z0-9_]{1,12}\]",
         ESC_PATTERN,
-        r"\{[A-Za-z_]\w{0,24}\}",
+        r"\{[A-Za-z_][A-Za-z0-9_]{0,24}\}",
         r"%[sd]\b",
         r"&(?:nbsp|amp|lt|gt|quot|#\d+);",
     ]
@@ -134,7 +134,7 @@ pub fn kw_lost(orig: &str, tr: &str) -> bool {
     static CODEY: OnceLock<Regex> = OnceLock::new();
     static CODE_WORDS: OnceLock<Regex> = OnceLock::new();
     let codey = CODEY.get_or_init(|| {
-        Regex::new(r"[=!<>]=|&&|\|\||\b(?:if|elsif|unless|while)\b\s*\(|\b(?:if|elsif|unless|while)\s+[!$@]+[A-Za-z_]|\b[A-Za-z_]\w*\s*=\s*[^\s=]").unwrap()
+        Regex::new(r"[=!<>]=|&&|\|\||\b(?:if|elsif|unless|while)\b\s*\(|\b(?:if|elsif|unless|while)\s+[!$@]+[A-Za-z_]|\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^\s=]").unwrap()
     });
     if !codey.is_match(orig) {
         return false;

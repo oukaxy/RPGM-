@@ -1,7 +1,9 @@
 pub mod config;
 pub mod error;
+pub mod extract;
 pub mod glossary;
 pub mod marshal;
+pub mod plugins;
 pub mod rgss3a;
 pub mod text;
 pub mod vocab;
