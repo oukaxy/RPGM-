@@ -1,0 +1,28 @@
+# `native/android` — RPG Maker Translator Native Android
+
+Aplikasi Android native berbasis **Kotlin + Jetpack Compose (Material 3)** sebagai UI tipis di atas mesin Rust **`rpgtl-core`** melalui **UniFFI 0.28**.
+
+## Arsitektur
+
+- `id.rpgtl.app` (`minSdk = 26`, `targetSdk = 35`, `compileSdk = 35`).
+- ABI default: `arm64-v8a` (opsional `armeabi-v7a` via `-PextraAbis=armeabi-v7a`).
+- **Seluruh logika domain** (ZIP, `Game.rgss3a`, Ruby Marshal 4.8, ekstraksi, masking, validasi, `diff_guard`, SQLite WAL, `rpgtl-backup` v1, dan HTTP LLM `rustls-tls`) hidup di `native/crates/rpgtl-core`.
+- **Kotlin** hanya menangani integrasi platform Android:
+  - SAF streaming (`ParcelFileDescriptor.detachFd()` untuk URI seekable, temp file otomatis untuk URI non-seekable).
+  - Penyimpanan API key opsional dengan `AndroidKeyStore` (`AES/GCM/NoPadding`).
+  - `TranslationService` (`foregroundServiceType="dataSync"`) dengan `PARTIAL_WAKE_LOCK` dan penanganan `onTimeout()` Android 15.
+  - `AndroidTextMeasurer` (`Paint.measureText` + memo cache LRU 4.000 entri).
+  - 5 tab Compose (`Proyek`, `Translate`, `Review`, `Ekspor`, `Pengaturan`) + layar penuh `FocusReview`.
+
+## Build & Pengujian
+
+Perangkat pengembangan lokal (`aarch64` Android) tidak memasang JDK/Gradle/Android SDK. Kompilasi Kotlin, unit test JVM, dan perakitan APK dijalankan di **GitHub Actions** (`.github/workflows/android-build.yml`, `ubuntu-latest`, JDK 17, Gradle 8.12).
+
+Alur build di CI:
+1. `cargo test --manifest-path native/Cargo.toml`
+2. `cargo ndk -t arm64-v8a -o native/android/app/src/main/jniLibs build --manifest-path native/Cargo.toml --release`
+3. `cargo build --manifest-path native/Cargo.toml --lib --bin uniffi-bindgen --features bindgen`
+4. Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./target/debug/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin`
+5. Dari direktori `native/android/`: `gradle testDebugUnitTest assembleDebug`
+
+> Catatan rilis: detail GitHub Secrets penandatanganan APK (`build_release`) ditambahkan pada Task 6 bersama `.github/workflows/android-build.yml`.
