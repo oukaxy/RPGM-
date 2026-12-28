@@ -1,0 +1,210 @@
+package id.rpgtl.app.data
+
+import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import uniffi.rpgtl_core.ImportSessionHandle
+import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.util.UUID
+
+sealed class StagedInput : Closeable {
+    class Fd(
+        val fd: Int,
+        private val closer: (Int) -> Unit = { raw ->
+            runCatching { ParcelFileDescriptor.adoptFd(raw).close() }
+        },
+    ) : StagedInput() {
+        private var transferred = false
+
+        fun markTransferred() {
+            transferred = true
+        }
+
+        override fun close() {
+            if (!transferred) {
+                transferred = true
+                closer(fd)
+            }
+        }
+    }
+
+    class TempFile(val file: File) : StagedInput() {
+        override fun close() {
+            runCatching {
+                if (file.exists()) file.delete()
+            }
+        }
+    }
+}
+
+object SafInputSelector {
+    fun select(
+        isSeekable: () -> Boolean,
+        detachFd: () -> Int,
+        stageToTemp: () -> File,
+        fdCloser: (Int) -> Unit = { raw ->
+            runCatching { ParcelFileDescriptor.adoptFd(raw).close() }
+        },
+    ): StagedInput {
+        val seekable = try {
+            isSeekable()
+        } catch (_: IOException) {
+            false
+        }
+        return if (seekable) {
+            StagedInput.Fd(detachFd(), fdCloser)
+        } else {
+            StagedInput.TempFile(stageToTemp())
+        }
+    }
+}
+
+class SafHelper(
+    private val context: Context,
+    private val cacheRoot: File = File(context.cacheDir, "saf-work").apply { mkdirs() },
+) {
+    private val resolver = context.contentResolver
+
+    fun createExportTempFile(fileName: String): File {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
+        return File(dir, safeName)
+    }
+
+    fun openSeekableOrStage(uri: Uri): StagedInput {
+        val pfd = resolver.openFileDescriptor(uri, "r")
+            ?: throw IOException("Tidak dapat membuka file yang dipilih")
+        var detached = false
+        return try {
+            SafInputSelector.select(
+                isSeekable = {
+                    try {
+                        Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_CUR)
+                        true
+                    } catch (_: ErrnoException) {
+                        // ESPIPE or other non-seekable FD: fall back to temp copy
+                        false
+                    }
+                },
+                detachFd = {
+                    detached = true
+                    pfd.detachFd()
+                },
+                stageToTemp = {
+                    val tmp = File(cacheRoot, "saf-in-${UUID.randomUUID()}.tmp")
+                    try {
+                        FileInputStream(pfd.fileDescriptor).use { input ->
+                            tmp.outputStream().use { output ->
+                                input.copyTo(output, bufferSize = 64 * 1024)
+                            }
+                        }
+                        tmp
+                    } catch (t: Throwable) {
+                        runCatching { tmp.delete() }
+                        throw t
+                    }
+                },
+            )
+        } finally {
+            if (!detached) {
+                runCatching { pfd.close() }
+            }
+        }
+    }
+
+    fun copyTempFileToUri(src: File, dstUri: Uri) {
+        try {
+            val out = resolver.openOutputStream(dstUri, "wt")
+                ?: throw IOException("Tidak dapat menulis ke lokasi tujuan")
+            out.use { output ->
+                src.inputStream().use { input ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+        } finally {
+            runCatching {
+                if (src.exists()) src.delete()
+            }
+        }
+    }
+
+    fun importFolderToSession(
+        treeUri: Uri,
+        session: ImportSessionHandle,
+        onProgress: (message: String, current: Int, total: Int) -> Unit,
+    ) {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val targets = mutableListOf<Pair<String, Uri>>()
+        collectDataFiles(treeUri, rootDocId, "", targets)
+
+        val total = targets.size.coerceAtLeast(1)
+        targets.forEachIndexed { idx, (relPath, docUri) ->
+            onProgress("Membaca $relPath", idx + 1, total)
+            openSeekableOrStage(docUri).use { staged ->
+                when (staged) {
+                    is StagedInput.Fd -> {
+                        staged.markTransferred()
+                        session.addFileFd(relPath, staged.fd)
+                    }
+                    is StagedInput.TempFile -> {
+                        val bytes = staged.file.readBytes()
+                        session.addFileBytes(relPath, bytes)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun collectDataFiles(
+        treeUri: Uri,
+        parentDocId: String,
+        prefix: String,
+        out: MutableList<Pair<String, Uri>>,
+    ) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(idIdx)
+                val name = cursor.getString(nameIdx) ?: continue
+                val mime = cursor.getString(mimeIdx) ?: ""
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                val low = name.lowercase()
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    // Only traverse directories that can contain RPG Maker data or plugins.js
+                    if (low in ALLOWED_DIRS) {
+                        collectDataFiles(treeUri, docId, rel, out)
+                    }
+                } else if (isRelevantFile(rel.lowercase())) {
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    out.add(rel to docUri)
+                }
+            }
+        }
+    }
+
+    private fun isRelevantFile(relLower: String): Boolean {
+        if (relLower.endsWith(".json") || relLower.endsWith(".rvdata2")) return true
+        return relLower.endsWith("js/plugins.js") ||
+            relLower.endsWith("js/rmmz_core.js") ||
+            relLower.endsWith("js/rpg_core.js")
+    }
+
+    companion object {
+        private val ALLOWED_DIRS = setOf("www", "data", "js")
+    }
+}
