@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod config;
 pub mod diff_guard;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod marshal;
 pub mod patch;
 pub mod plugins;
 pub mod rgss3a;
+pub mod storage;
 pub mod text;
 pub mod vocab;
 pub mod zip_io;
