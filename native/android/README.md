@@ -14,9 +14,9 @@ Aplikasi Android native berbasis **Kotlin + Jetpack Compose (Material 3)** sebag
   - `AndroidTextMeasurer` (`Paint.measureText` + memo cache LRU 4.000 entri).
   - 5 tab Compose (`Proyek`, `Translate`, `Review`, `Ekspor`, `Pengaturan`) + layar penuh `FocusReview`.
 
-## Build & Pengujian
+## Build & Pengujian (GitHub Actions CI)
 
-Perangkat pengembangan lokal (`aarch64` Android) tidak memasang JDK/Gradle/Android SDK. Kompilasi Kotlin, unit test JVM, dan perakitan APK dijalankan di **GitHub Actions** (`.github/workflows/android-build.yml`, `ubuntu-latest`, JDK 17, Gradle 8.12).
+Perangkat pengembangan lokal (`aarch64` Android) tidak memasang JDK/Gradle/Android SDK. Kompilasi Kotlin, unit test JVM (`gradle testDebugUnitTest`), dan perakitan APK (`gradle assembleDebug` / `assembleRelease`) dijalankan di **GitHub Actions** (`.github/workflows/android-build.yml`, `ubuntu-latest`, JDK 17, Gradle 8.12, NDK `27.2.12479018`).
 
 Alur build di CI:
 1. `cargo test --manifest-path native/Cargo.toml`
@@ -25,4 +25,20 @@ Alur build di CI:
 4. Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./target/debug/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin`
 5. Dari direktori `native/android/`: `gradle testDebugUnitTest assembleDebug`
 
-> Catatan rilis: detail GitHub Secrets penandatanganan APK (`build_release`) ditambahkan pada Task 6 bersama `.github/workflows/android-build.yml`.
+> Catatan penting: `uniffi-bindgen generate` memanggil `cargo metadata` secara internal sehingga **wajib** dijalankan dengan `working-directory: native`.
+
+### Menjalankan via `workflow_dispatch`
+
+Di tab **Actions → Build Android Native App → Run workflow**, tersedia dua opsi:
+- `build_armeabi_v7a` (default `false`): menambahkan build `armeabi-v7a` (ARM 32-bit) selain `arm64-v8a`.
+- `build_release` (default `false`): merakit `assembleRelease`. APK otomatis ditandatangani jika GitHub Secrets rilis dikonfigurasi.
+
+### GitHub Secrets untuk Penandatanganan Rilis
+
+Untuk menghasilkan release APK bertanda tangan, tambahkan Secrets berikut di **Settings → Secrets and variables → Actions**:
+- `ANDROID_KEYSTORE_B64`: isi file `.jks`/`.keystore` yang di-encode Base64 satu baris.
+- `ANDROID_KEYSTORE_PASSWORD`: password keystore.
+- `ANDROID_KEY_ALIAS`: nama alias kunci.
+- `ANDROID_KEY_PASSWORD`: password kunci alias.
+
+Hasil APK tersedia sebagai artifact `rpgtl-android-apks`.
