@@ -297,7 +297,7 @@ fun TranslateScreen(
 
 @Composable
 private fun LiveJobStatusCard(coordinator: TranslationCoordinator) {
-    val jobState by coordinator.state.collectAsStateWithLifecycle()
+    val jobState = coordinator.state.collectAsStateWithLifecycle().value
     when (jobState) {
         JobUiState.Idle -> {}
         is JobUiState.Running -> {
