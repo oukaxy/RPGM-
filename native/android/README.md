@@ -6,7 +6,7 @@ Aplikasi Android native **RPGM+** berbasis **Kotlin + Jetpack Compose (Material 
 
 - `id.rpgtl.app` (`minSdk = 26`, `targetSdk = 35`, `compileSdk = 35`).
 - ABI default: `arm64-v8a` (opsi `-PextraAbis=armeabi-v7a` mengaktifkan split APK per ABI agar ukuran per file tetap kecil).
-- Build `release` mengaktifkan R8 (`isMinifyEnabled = true`), `isShrinkResources = true`, `localeFilters += "id"`, `buildConfig = false`, dan 7 ikon vector lokal (tanpa `material-icons-extended` / `documentfile`).
+- Build `release` mengaktifkan R8 (`isMinifyEnabled = true`), `isShrinkResources = true`, `resourceConfigurations` (`id`, `in`), `buildConfig = false`, dan 7 ikon vector lokal (tanpa `material-icons-extended` / `documentfile`).
 - **Seluruh logika domain** (ZIP, `Game.rgss3a`, Ruby Marshal 4.8, ekstraksi, masking, validasi, `diff_guard`, SQLite WAL, `rpgtl-backup` v1, dan HTTP LLM `rustls-tls`) hidup di `native/crates/rpgtl-core`.
 - **Kotlin** hanya menangani integrasi platform Android:
   - Inisialisasi engine, Keystore, dan pembersihan file sementara secara asinkron di `Dispatchers.IO` (UI menunggu `isReadyFlow`).

@@ -34,6 +34,8 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        resourceConfigurations.addAll(listOf("id", "in"))
+
         if (extraAbisProp.isEmpty()) {
             ndk {
                 abiFilters.clear()
@@ -51,10 +53,6 @@ android {
                 isUniversalApk = false
             }
         }
-    }
-
-    androidResources {
-        localeFilters += "id"
     }
 
     signingConfigs {
