@@ -23,7 +23,7 @@ Perangkat pengembangan lokal (`aarch64` Android) tidak memasang JDK/Gradle/Andro
 Alur build di CI:
 1. Job paralel `rust-tests`: `cargo test --manifest-path native/Cargo.toml`
 2. Job paralel `build-android-so`:
-   - `taiki-e/install-action@cargo-ndk` (prebuilt)
+   - Prebuilt `cargo-ndk` `v4.1.2` (diunduh dari GitHub Releases resmi + cek SHA-256)
    - Dari direktori `native/`: `cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release`
    - `cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen`
    - Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin`

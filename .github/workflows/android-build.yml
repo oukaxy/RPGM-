@@ -67,8 +67,15 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      - name: Install prebuilt cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+      - name: Install prebuilt cargo-ndk v4.1.2
+        run: |
+          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/cargo-ndk-extract"
+          curl -fsSL "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-gnu-v4.1.2.tgz" -o "$RUNNER_TEMP/cargo-ndk.tgz"
+          echo "9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1  $RUNNER_TEMP/cargo-ndk.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-ndk.tgz" -C "$RUNNER_TEMP/cargo-ndk-extract"
+          install -m 0755 "$(find "$RUNNER_TEMP/cargo-ndk-extract" -type f -name cargo-ndk | head -n 1)" "$HOME/.cargo/bin/cargo-ndk"
+          rm -rf "$RUNNER_TEMP/cargo-ndk.tgz" "$RUNNER_TEMP/cargo-ndk-extract"
+          cargo ndk --version
 
       - name: Build Rust .so for Android via cargo-ndk
         working-directory: native
