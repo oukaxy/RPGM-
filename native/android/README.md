@@ -25,8 +25,8 @@ Alur build di CI:
 2. Job paralel `build-android-so`:
    - Prebuilt `cargo-ndk` `v4.1.2` (diunduh dari GitHub Releases resmi + cek SHA-256)
    - Dari direktori `native/`: `cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release`
-   - `cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen`
-   - Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin`
+   - `cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen`
+   - Dari direktori `native/`: `./target/debug/uniffi-bindgen generate --library ./target/debug/librpgtl_core.so --language kotlin --out-dir ./android/app/build/generated/uniffi/kotlin` (memakai `.so` debug host karena `.so` rilis di-strip simbolnya)
 3. Job `gradle-apk`: menggabungkan `gradle testDebugUnitTest assembleDebug [assembleRelease]` dalam satu pemanggilan.
 
 > Catatan penting: `cargo ndk` dan `uniffi-bindgen generate` memanggil `cargo metadata` secara internal sehingga **wajib** dijalankan dengan `working-directory: native`.

@@ -88,16 +88,17 @@ jobs:
             cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release
           fi
 
-      - name: Build uniffi-bindgen
-        run: cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen
+      - name: Build host cdylib and uniffi-bindgen
+        run: cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
 
-      - name: Generate Kotlin UniFFI bindings from Android .so
+      - name: Generate Kotlin UniFFI bindings
         working-directory: native
         run: |
           ./target/debug/uniffi-bindgen generate \
-            --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so \
+            --library ./target/debug/librpgtl_core.so \
             --language kotlin \
             --out-dir ./android/app/build/generated/uniffi/kotlin
+          test -f ./android/app/build/generated/uniffi/kotlin/uniffi/rpgtl_core/rpgtl_core.kt
 
       - name: Upload native libs & bindings
         uses: actions/upload-artifact@v4

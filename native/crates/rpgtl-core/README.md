@@ -30,11 +30,11 @@ Inti mesin Rust untuk **RPG Maker Translator Native Android** (MV, MZ, dan VX Ac
 # Jalankan seluruh pengujian Rust (termasuk mock HTTP server & facade UniFFI):
 cargo test --manifest-path native/Cargo.toml
 
-# Generate binding Kotlin UniFFI (untuk Android/CI):
-cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen
+# Generate binding Kotlin UniFFI (untuk Android/CI; release .so sudah di-strip simbolnya):
+cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
 # Wajib dijalankan dari direktori native/ (uniffi-bindgen memanggil cargo metadata):
 (cd native && ./target/debug/uniffi-bindgen generate \
-  --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so \
+  --library ./target/debug/librpgtl_core.so \
   --language kotlin \
   --out-dir ./android/app/build/generated/uniffi/kotlin)
 ```
