@@ -1,7 +1,6 @@
 package id.rpgtl.app.ui.review
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -9,17 +8,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -41,7 +37,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,12 +44,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import id.rpgtl.app.RpgtlApp
-import id.rpgtl.app.service.JobUiState
 import id.rpgtl.app.ui.common.CompactButtonPadding
 import id.rpgtl.app.ui.common.NoticeBanner
 import id.rpgtl.app.ui.common.SectionCard
@@ -69,6 +66,34 @@ import uniffi.rpgtl_core.FfiEntrySummary
 import uniffi.rpgtl_core.FfiReviewIssueFilter
 import uniffi.rpgtl_core.FfiSearchMode
 
+private val STATUS_FILTER_OPTIONS = listOf(
+    null to "Semua",
+    "done" to "Selesai",
+    "edited" to "Diedit",
+    "error" to "Error",
+    "pending" to "Pending",
+    "skipped" to "Dilewati",
+    "unchecked" to "Belum dicek",
+    "check_later" to "Cek nanti",
+)
+
+private val ISSUE_FILTER_OPTIONS = listOf(
+    FfiReviewIssueFilter.ALL to "Semua",
+    FfiReviewIssueFilter.CODE_DIFF to "Kode berubah",
+    FfiReviewIssueFilter.CUT_RISK to "Mungkin terpotong",
+    FfiReviewIssueFilter.LONG_LINE to "Baris panjang",
+    FfiReviewIssueFilter.FOREIGN to "Kata asing PT/ES",
+    FfiReviewIssueFilter.STRAY to "Aksara asing/Jepang",
+    FfiReviewIssueFilter.ENGLISH_LEFT to "Ada kata Inggris",
+    FfiReviewIssueFilter.LEFT_UNTRANSLATED to "Belum diterjemahkan",
+)
+
+private val SEARCH_MODE_OPTIONS = listOf(
+    FfiSearchMode.LOOSE to "Longgar",
+    FfiSearchMode.EXACT to "Persis",
+    FfiSearchMode.REGEX to "Regex",
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ReviewScreen(
@@ -76,19 +101,19 @@ fun ReviewScreen(
     onOpenFocus: (Long) -> Unit,
     onRequestNotifPermission: () -> Unit = {},
 ) {
-    val state by vm.state.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as RpgtlApp
-    val activePid by app.activeProjectIdFlow.collectAsState()
-    val jobState by app.coordinator.state.collectAsState()
-    val isRunning = jobState is JobUiState.Running || jobState is JobUiState.Pausing
+    val activePid by app.activeProjectIdFlow.collectAsStateWithLifecycle()
+    val isRunning by app.coordinator.isRunningFlow.collectAsStateWithLifecycle()
+    val terminalEvent by app.coordinator.terminalEventFlow.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
     var showFilterSheet by remember { mutableStateOf(false) }
     var showBulkReplace by remember { mutableStateOf(false) }
     var cutRiskTooltip by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(activePid, jobState is JobUiState.Finished, jobState is JobUiState.QuotaPaused) {
+    LaunchedEffect(activePid, terminalEvent) {
         vm.refreshProjectAndQuery(resetPage = false)
     }
 
@@ -178,17 +203,7 @@ fun ReviewScreen(
 
                 Text("Status", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val statuses = listOf(
-                        null to "Semua",
-                        "done" to "Selesai",
-                        "edited" to "Diedit",
-                        "error" to "Error",
-                        "pending" to "Pending",
-                        "skipped" to "Dilewati",
-                        "unchecked" to "Belum dicek",
-                        "check_later" to "Cek nanti",
-                    )
-                    statuses.forEach { (code, label) ->
+                    STATUS_FILTER_OPTIONS.forEach { (code, label) ->
                         FilterChip(
                             selected = state.filter.status == code,
                             onClick = { vm.updateFilter { it.copy(status = code) } },
@@ -200,17 +215,7 @@ fun ReviewScreen(
 
                 Text("Masalah / Pemeriksaan", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val issues = listOf(
-                        FfiReviewIssueFilter.ALL to "Semua",
-                        FfiReviewIssueFilter.CODE_DIFF to "Kode berubah",
-                        FfiReviewIssueFilter.CUT_RISK to "Mungkin terpotong",
-                        FfiReviewIssueFilter.LONG_LINE to "Baris panjang",
-                        FfiReviewIssueFilter.FOREIGN to "Kata asing PT/ES",
-                        FfiReviewIssueFilter.STRAY to "Aksara asing/Jepang",
-                        FfiReviewIssueFilter.ENGLISH_LEFT to "Ada kata Inggris",
-                        FfiReviewIssueFilter.LEFT_UNTRANSLATED to "Belum diterjemahkan",
-                    )
-                    issues.forEach { (issue, label) ->
+                    ISSUE_FILTER_OPTIONS.forEach { (issue, label) ->
                         FilterChip(
                             selected = state.filter.issue == issue,
                             onClick = { vm.updateFilter { it.copy(issue = issue) } },
@@ -374,11 +379,7 @@ fun ReviewScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    FfiSearchMode.LOOSE to "Longgar",
-                    FfiSearchMode.EXACT to "Persis",
-                    FfiSearchMode.REGEX to "Regex",
-                ).forEach { (mode, label) ->
+                SEARCH_MODE_OPTIONS.forEach { (mode, label) ->
                     FilterChip(
                         selected = state.filter.searchMode == mode,
                         onClick = { vm.updateFilter { it.copy(searchMode = mode) } },
@@ -411,7 +412,7 @@ fun ReviewScreen(
         ) {
             state.filteredPreview?.let { prev ->
                 if (state.hasActiveFilter && prev.total > 0uL) {
-                    item(key = "filtered_actions") {
+                    item(key = "filtered_actions", contentType = "filtered_actions") {
                         SectionCard(
                             borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
                             contentPadding = PaddingValues(12.dp),
@@ -446,14 +447,14 @@ fun ReviewScreen(
                 }
             }
 
-            items(state.items, key = { it.id }) { entry ->
+            items(state.items, key = { it.id }, contentType = { "entry" }) { entry ->
                 EntryCard(
                     entry = entry,
                     onOpen = { onOpenFocus(entry.id) },
                     onCutRiskTap = { tip -> cutRiskTooltip = tip },
                 )
             }
-            item { Spacer(modifier = Modifier.height(6.dp)) }
+            item(contentType = "spacer") { Spacer(modifier = Modifier.height(6.dp)) }
         }
 
         // Pagination footer
@@ -512,96 +513,91 @@ private fun EntryCard(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
-        Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .fillMaxHeight()
-                    .background(edge),
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawRect(color = edge, size = Size(4.dp.toPx(), size.height))
+                }
+                .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "${entry.category} · ${entry.file}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp),
-                    )
-                    Text(
-                        entry.status,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = edge,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                if (entry.speaker.isNotBlank()) {
-                    Text(
-                        entry.speaker,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
                 Text(
-                    entry.original,
-                    style = MaterialTheme.typography.bodySmall,
+                    "${entry.category} · ${entry.file}",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
                 Text(
-                    entry.translation.ifBlank { "(belum ada terjemahan)" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (entry.translation.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
+                    entry.status,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = edge,
+                    maxLines = 1,
+                    softWrap = false,
                 )
-                if (entry.error.isNotBlank()) {
-                    Text(
-                        entry.error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                val hasBadges = entry.longLine || entry.codeDiff || entry.cutRisk != null || entry.reviewed || entry.checkLater
-                if (hasBadges) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(top = 2.dp),
-                    ) {
-                        if (entry.longLine) {
-                            StatusBadge(text = "baris panjang", color = MaterialTheme.colorScheme.tertiary)
+            }
+            if (entry.speaker.isNotBlank()) {
+                Text(
+                    entry.speaker,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                entry.original,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                entry.translation.ifBlank { "(belum ada terjemahan)" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (entry.translation.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (entry.error.isNotBlank()) {
+                Text(
+                    entry.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            val hasBadges = entry.longLine || entry.codeDiff || entry.cutRisk != null || entry.reviewed || entry.checkLater
+            if (hasBadges) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    if (entry.longLine) {
+                        StatusBadge(text = "baris panjang", color = MaterialTheme.colorScheme.tertiary)
+                    }
+                    if (entry.codeDiff) {
+                        StatusBadge(text = "kode berubah", color = MaterialTheme.colorScheme.error)
+                    }
+                    entry.cutRisk?.let { cr ->
+                        Box(
+                            modifier = Modifier
+                                .clip(BadgeShape)
+                                .clickable { onCutRiskTap(cr) },
+                        ) {
+                            StatusBadge(text = "Mungkin terpotong", color = MaterialTheme.colorScheme.error)
                         }
-                        if (entry.codeDiff) {
-                            StatusBadge(text = "kode berubah", color = MaterialTheme.colorScheme.error)
-                        }
-                        entry.cutRisk?.let { cr ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(BadgeShape)
-                                    .clickable { onCutRiskTap(cr) },
-                            ) {
-                                StatusBadge(text = "Mungkin terpotong", color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                        if (entry.reviewed) {
-                            StatusBadge(text = "Sudah dicek", color = MaterialTheme.colorScheme.primary)
-                        }
-                        if (entry.checkLater) {
-                            StatusBadge(text = "Cek nanti", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                    }
+                    if (entry.reviewed) {
+                        StatusBadge(text = "Sudah dicek", color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (entry.checkLater) {
+                        StatusBadge(text = "Cek nanti", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

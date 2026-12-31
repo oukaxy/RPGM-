@@ -1,19 +1,26 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rand::Rng;
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{eff_cfg, ui_msg, GlobalConfig, ProjectConfig};
+use crate::config::{eff_cfg_cow, ui_msg, GlobalConfig, ProjectConfig};
 use crate::error::{LlmErrDetail, RpgtlError};
-use crate::glossary::{notes_for, parse_glossary, parse_notes, sim_norm, terms_for};
-use crate::llm::{build_messages, lang_prompt_label, parse_json_loose, sleep_cancel, to_id_text_list, with_retry, LlmClient, PromptUnit};
-use crate::storage::{sha256_hex, EntryRecord, Storage};
+use crate::glossary::{notes_for, parse_glossary, parse_notes, sim_norm, GlossaryMatcher};
+use crate::llm::{
+    build_messages_with_system, lang_prompt_label, parse_json_loose, sleep_cancel,
+    to_id_text_list, with_retry, LlmClient, PreparedRequestCtx, PromptUnit,
+};
+use crate::storage::{EntryRecord, Storage};
 use crate::text::{
-    code_problem, label_limit, len_off, limit_for, mask_text, num_diff, unmask_full, MaskedText,
-    TextMeasurer,
+    code_problem, label_limit, len_off, limit_for, mask_text, num_diff, unmask_full,
+    CachedTextMeasurer, MaskedText, TextMeasurer,
 };
 use crate::vocab::{english_left, fix_kana, foreign_words, garbled, stray};
 
@@ -25,26 +32,37 @@ pub fn cache_key(
     terms: &[(String, String)],
     notes: &[(String, String)],
 ) -> String {
-    let mut s = format!("{src}|{tgt}|{model}|{original}");
+    let mut h = Sha256::new();
+    h.update(src.as_bytes());
+    h.update(b"|");
+    h.update(tgt.as_bytes());
+    h.update(b"|");
+    h.update(model.as_bytes());
+    h.update(b"|");
+    h.update(original.as_bytes());
     if !terms.is_empty() {
-        let g = terms
-            .iter()
-            .map(|(a, b)| format!("{a}={b}"))
-            .collect::<Vec<_>>()
-            .join(";");
-        s.push_str("|g:");
-        s.push_str(&g);
+        h.update(b"|g:");
+        for (i, (a, b)) in terms.iter().enumerate() {
+            if i > 0 {
+                h.update(b";");
+            }
+            h.update(a.as_bytes());
+            h.update(b"=");
+            h.update(b.as_bytes());
+        }
     }
     if !notes.is_empty() {
-        let n = notes
-            .iter()
-            .map(|(a, b)| format!("{a}={b}"))
-            .collect::<Vec<_>>()
-            .join(";");
-        s.push_str("|n:");
-        s.push_str(&n);
+        h.update(b"|n:");
+        for (i, (a, b)) in notes.iter().enumerate() {
+            if i > 0 {
+                h.update(b";");
+            }
+            h.update(a.as_bytes());
+            h.update(b"=");
+            h.update(b.as_bytes());
+        }
     }
-    sha256_hex(&s)
+    hex::encode(h.finalize())
 }
 
 pub fn cache_ok(text: &str, original: &str, tgt: &str) -> bool {
@@ -57,11 +75,37 @@ pub fn cache_ok(text: &str, original: &str, tgt: &str) -> bool {
 }
 
 fn gloss_miss(must: &[(String, String)], t: &str) -> Vec<(String, String)> {
+    if must.is_empty() {
+        return Vec::new();
+    }
     let low = t.to_lowercase();
     must.iter()
         .filter(|(_, b)| !low.contains(&b.to_lowercase()))
         .cloned()
         .collect()
+}
+
+fn gloss_miss_count(must: &[(String, String)], t: &str) -> usize {
+    if must.is_empty() {
+        return 0;
+    }
+    let low = t.to_lowercase();
+    must.iter()
+        .filter(|(_, b)| !low.contains(&b.to_lowercase()))
+        .count()
+}
+
+fn lang_issues(t: &str, orig: &str, tgt: &str) -> (usize, Vec<String>) {
+    let eng = english_left(t, tgt, orig);
+    let grb = garbled(t, orig);
+    let score = eng.len() + grb.len() * 3;
+    if score == 0 {
+        return (0, Vec::new());
+    }
+    let mut left = eng;
+    left.extend(grb);
+    left.truncate(6);
+    (score, left)
 }
 
 fn lang_score(t: &str, orig: &str, tgt: &str) -> usize {
@@ -81,7 +125,9 @@ fn check_translation(masked_orig: &str, masked: &MaskedText, txt: &str) -> Optio
     let fw = foreign_words(txt, masked_orig);
     if !fw.is_empty() {
         let sample = fw.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-        return Some(format!("Ada kata bahasa asing (Prancis/Spanyol/Portugis/dll) yang muncul: {sample}"));
+        return Some(format!(
+            "Ada kata bahasa asing (Prancis/Spanyol/Portugis/dll) yang muncul: {sample}"
+        ));
     }
     if let Some(cp) = code_problem(masked_orig, txt) {
         return Some(cp.to_string());
@@ -162,7 +208,10 @@ pub fn estimate_cost(
         if seen.insert(e.original.as_str()) {
             let n = mask_text(&e.original).text.chars().count();
             chars += n;
-            if src == "ja" || src == "zh" || ((src == "auto" || src == "all") && e.source() == "ja") {
+            if src == "ja"
+                || src == "zh"
+                || ((src == "auto" || src == "all") && e.parsed_payload().source == "ja")
+            {
                 ja += n;
             }
         }
@@ -185,7 +234,10 @@ pub fn estimate_cost(
             .max((chars + tuned.max_chars - 1) / tuned.max_chars)
     };
     let body = ja as f64 + (chars - ja) as f64 * 0.3;
-    let in_tok = (body + items as f64 * 15.0 + batches as f64 * (400.0 + (pcfg.style.chars().count() as f64 / 3.5).ceil())).round() as u64;
+    let in_tok = (body
+        + items as f64 * 15.0
+        + batches as f64 * (400.0 + (pcfg.style.chars().count() as f64 / 3.5).ceil()))
+    .round() as u64;
     let out_tok = (ja as f64 + (chars - ja) as f64 * 0.36 + items as f64 * 5.0).round() as u64;
     let cost = if gcfg.price_in > 0.0 || gcfg.price_out > 0.0 {
         Some((in_tok as f64 * gcfg.price_in + out_tok as f64 * gcfg.price_out) / 1e6)
@@ -295,8 +347,29 @@ fn make_batches(units: &[WorkUnit], size: usize, max_chars: usize) -> Vec<Vec<Wo
     out
 }
 
+fn make_batches_owned(units: Vec<WorkUnit>, size: usize, max_chars: usize) -> Vec<Vec<WorkUnit>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut n = 0usize;
+    for u in units {
+        let ul = u.masked.text.chars().count();
+        if !cur.is_empty() && (cur.len() >= size.max(1) || n + ul > max_chars.max(100)) {
+            out.push(cur);
+            cur = Vec::new();
+            n = 0;
+        }
+        n += ul;
+        cur.push(u);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 struct SharedGate {
     until: Option<Instant>,
+    next_slot: Option<Instant>,
     pace_ms: u64,
     cur_conc: usize,
     max_conc: usize,
@@ -309,7 +382,6 @@ struct SharedGate {
     done_count: u64,
     error_count: u64,
     streak: usize,
-    act_batches: HashMap<u64, (u32, Instant, String)>,
     next_bn: u64,
     phase: String,
     recent_completions: VecDeque<(Instant, u64)>,
@@ -322,55 +394,103 @@ struct BatchOut {
     drafts: HashMap<i64, String>,
 }
 
-fn translate_batch<'a>(
-    units: Vec<WorkUnit>,
+struct BatchCtx {
     client: Arc<LlmClient>,
     gcfg: Arc<GlobalConfig>,
+    req_ctx: Arc<PreparedRequestCtx>,
     api_key: Arc<String>,
-    src: Arc<String>,
-    tgt: Arc<String>,
-    style: Arc<String>,
     gate: Arc<Mutex<SharedGate>>,
     auto: bool,
+    split_sem: Arc<Semaphore>,
     cancel: CancellationToken,
-    budget: Arc<Mutex<i32>>,
+}
+
+const MAX_SPLIT_DEPTH: u8 = 5;
+
+fn take_split_budget(budget: &AtomicI32) -> bool {
+    let mut cur = budget.load(Ordering::Relaxed);
+    while cur > 0 {
+        match budget.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+    false
+}
+
+fn translate_batch<'a>(
+    units: Vec<WorkUnit>,
+    ctx_env: Arc<BatchCtx>,
+    budget: Arc<AtomicI32>,
+    depth: u8,
     keep: Arc<Mutex<HashMap<i64, String>>>,
     why: Arc<Mutex<HashMap<i64, String>>>,
     drafts: Arc<Mutex<HashMap<i64, String>>>,
 ) -> Pin<Box<dyn Future<Output = Result<BatchOut, LlmErrDetail>> + Send + 'a>> {
     Box::pin(async move {
-        if cancel.is_cancelled() {
+        if ctx_env.cancel.is_cancelled() {
             return Err(LlmErrDetail::aborted());
         }
-        let ctx = units.first().map(|u| u.ctx.clone()).unwrap_or_default();
+        let ctx_lines = units.first().map(|u| u.ctx.as_slice()).unwrap_or(&[]);
         let prompt_units: Vec<PromptUnit> = units.iter().map(WorkUnit::to_prompt).collect();
-        let msgs = build_messages(&src, &tgt, &prompt_units, &ctx, &style);
+        let msgs = Arc::new(build_messages_with_system(
+            ctx_env.req_ctx.system_prompt.clone(),
+            &prompt_units,
+            ctx_lines,
+        ));
 
-        let resp = with_retry(4, 1000, 60_000, &cancel, || {
-            let client = client.clone();
-            let gcfg = gcfg.clone();
-            let api_key = api_key.clone();
-            let msgs = msgs.clone();
-            let gate = gate.clone();
-            let cancel = cancel.clone();
+        let resp = with_retry(4, 1000, 60_000, &ctx_env.cancel, || {
+            let env = Arc::clone(&ctx_env);
+            let msgs = Arc::clone(&msgs);
             async move {
                 let wait_ms = {
-                    let g = gate.lock().unwrap();
-                    let u = g
+                    let mut g = env.gate.lock().unwrap();
+                    let now = Instant::now();
+                    let until_ms = g
                         .until
-                        .and_then(|t| t.checked_duration_since(Instant::now()))
-                        .map(|d| d.as_millis() as u64)
+                        .and_then(|t| t.checked_duration_since(now))
+                        .map(|d| {
+                            // Add small jitter so waiting workers do not wake in a thundering herd.
+                            let jitter = rand::thread_rng().gen_range(40u64..=260u64);
+                            d.as_millis() as u64 + jitter
+                        })
                         .unwrap_or(0);
-                    u.max(g.pace_ms)
+                    let slot_ms = if g.pace_ms > 0 {
+                        let base = g.next_slot.map_or(now, |s| s.max(now));
+                        let target = base + Duration::from_millis(g.pace_ms);
+                        g.next_slot = Some(target);
+                        target.saturating_duration_since(now).as_millis() as u64
+                    } else {
+                        0
+                    };
+                    until_ms.max(slot_ms)
                 };
                 if wait_ms > 0 {
-                    sleep_cancel(wait_ms, &cancel).await?;
+                    sleep_cancel(wait_ms, &env.cancel).await?;
                 }
-                match client.chat(&gcfg, &api_key, &msgs, &cancel).await {
+                let _permit = tokio::select! {
+                    _ = env.cancel.cancelled() => return Err(LlmErrDetail::aborted()),
+                    p = env.split_sem.acquire() => p.map_err(|_| LlmErrDetail::aborted())?,
+                };
+                match env
+                    .client
+                    .chat_prepared(
+                        &env.gcfg,
+                        &env.req_ctx,
+                        &env.api_key,
+                        &msgs,
+                        true,
+                        &env.cancel,
+                    )
+                    .await
+                {
                     Ok(r) => {
-                        let mut g = gate.lock().unwrap();
+                        let mut g = env.gate.lock().unwrap();
                         g.pace_ms = if g.pace_ms < 150 { 0 } else { g.pace_ms / 2 };
-                        if auto {
+                        if g.pace_ms == 0 {
+                            g.next_slot = None;
+                        }
+                        if env.auto {
                             g.ok_run += 1;
                             if g.ok_run >= 2 && g.cur_conc < g.max_conc {
                                 g.cur_conc += 1;
@@ -381,8 +501,8 @@ fn translate_batch<'a>(
                     }
                     Err(mut e) => {
                         if e.status == 429 {
-                            let mut g = gate.lock().unwrap();
-                            if auto {
+                            let mut g = env.gate.lock().unwrap();
+                            if env.auto {
                                 g.cur_conc = g.cur_conc.saturating_sub(1).max(1);
                                 g.ok_run = 0;
                             }
@@ -405,7 +525,7 @@ fn translate_batch<'a>(
 
         let resp = match resp {
             Ok(r) => {
-                let mut g = gate.lock().unwrap();
+                let mut g = ctx_env.gate.lock().unwrap();
                 g.tokens_in += r.usage.prompt_tokens;
                 g.tokens_out += r.usage.completion_tokens;
                 r
@@ -415,32 +535,34 @@ fn translate_batch<'a>(
                     return Err(e);
                 }
                 if let Some(ref u) = e.usage {
-                    let mut g = gate.lock().unwrap();
+                    let mut g = ctx_env.gate.lock().unwrap();
                     g.tokens_in += u.prompt_tokens;
                     g.tokens_out += u.completion_tokens;
                 }
-                let can_split = e.split && units.len() > 1 && {
-                    let mut b = budget.lock().unwrap();
-                    if *b > 0 {
-                        *b -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                };
+                let can_split =
+                    e.split && units.len() > 1 && depth < MAX_SPLIT_DEPTH && take_split_budget(&budget);
                 if can_split {
                     let mid = units.len() / 2;
-                    let left = units[..mid].to_vec();
-                    let right = units[mid..].to_vec();
+                    let mut left = units;
+                    let right = left.split_off(mid);
                     let (ra, rb) = tokio::join!(
                         translate_batch(
-                            left, client.clone(), gcfg.clone(), api_key.clone(), src.clone(), tgt.clone(),
-                            style.clone(), gate.clone(), auto, cancel.clone(),
-                            budget.clone(), keep.clone(), why.clone(), drafts.clone()
+                            left,
+                            Arc::clone(&ctx_env),
+                            Arc::clone(&budget),
+                            depth + 1,
+                            Arc::clone(&keep),
+                            Arc::clone(&why),
+                            Arc::clone(&drafts),
                         ),
                         translate_batch(
-                            right, client, gcfg, api_key, src, tgt,
-                            style, gate, auto, cancel, budget, keep, why, drafts
+                            right,
+                            ctx_env,
+                            budget,
+                            depth + 1,
+                            keep,
+                            why,
+                            drafts,
                         )
                     );
                     let ra = ra?;
@@ -451,9 +573,13 @@ fn translate_batch<'a>(
                     fail.extend(rb.fail);
                     let mut draft_out = ra.drafts;
                     draft_out.extend(rb.drafts);
-                    return Ok(BatchOut { ok, fail, drafts: draft_out });
+                    return Ok(BatchOut {
+                        ok,
+                        fail,
+                        drafts: draft_out,
+                    });
                 }
-                let mut fail = HashMap::new();
+                let mut fail = HashMap::with_capacity(units.len());
                 for u in units {
                     fail.insert(u.id, e.message.clone());
                 }
@@ -472,6 +598,10 @@ fn translate_batch<'a>(
         let mut fail = HashMap::new();
         let mut draft_out = HashMap::new();
 
+        // Batch-lock shared tracking maps once instead of once per item.
+        let mut local_why = Vec::new();
+        let mut local_drafts = Vec::new();
+        let mut local_keep = Vec::new();
         for (id, raw_txt) in pairs {
             if ok.contains_key(&id) {
                 continue;
@@ -481,64 +611,104 @@ fn translate_batch<'a>(
             };
             let txt = fix_kana(&raw_txt);
             if let Some(bad) = check_translation(&u.masked.text, &u.masked, &txt) {
-                why.lock().unwrap().insert(id, bad);
+                local_why.push((id, bad));
                 if !txt.trim().is_empty() {
-                    drafts.lock().unwrap().insert(id, txt);
+                    local_drafts.push((id, txt));
                 }
             } else {
-                keep.lock().unwrap().entry(id).or_insert_with(|| txt.clone());
+                local_keep.push((id, txt.clone()));
                 ok.insert(id, txt);
             }
         }
-
-        let missing: Vec<WorkUnit> = units.iter().filter(|u| !ok.contains_key(&u.id)).cloned().collect();
-        if missing.is_empty() {
-            return Ok(BatchOut { ok, fail, drafts: draft_out });
-        }
-        if units.len() == 1 {
-            let id = units[0].id;
-            let msg = why
-                .lock()
-                .unwrap()
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| ui_msg::BAD_JSON.to_string());
-            if let Some(d) = drafts.lock().unwrap().get(&id).cloned() {
-                draft_out.insert(id, d);
+        if !local_why.is_empty() {
+            let mut w = why.lock().unwrap();
+            for (id, msg) in local_why {
+                w.insert(id, msg);
             }
-            fail.insert(id, msg);
-            return Ok(BatchOut { ok, fail, drafts: draft_out });
+        }
+        if !local_drafts.is_empty() {
+            let mut d = drafts.lock().unwrap();
+            for (id, txt) in local_drafts {
+                d.insert(id, txt);
+            }
+        }
+        if !local_keep.is_empty() {
+            let mut k = keep.lock().unwrap();
+            for (id, txt) in local_keep {
+                k.entry(id).or_insert(txt);
+            }
         }
 
-        let parts = if missing.len() < units.len() {
-            vec![missing]
-        } else {
-            let mid = units.len() / 2;
-            vec![units[..mid].to_vec(), units[mid..].to_vec()]
-        };
-        for part in parts {
+        let missing: Vec<WorkUnit> = units
+            .iter()
+            .filter(|u| !ok.contains_key(&u.id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(BatchOut {
+                ok,
+                fail,
+                drafts: draft_out,
+            });
+        }
+        if units.len() == 1 || depth >= MAX_SPLIT_DEPTH || !take_split_budget(&budget) {
+            let w_guard = why.lock().unwrap();
+            let d_guard = drafts.lock().unwrap();
+            for u in missing {
+                let msg = w_guard
+                    .get(&u.id)
+                    .cloned()
+                    .unwrap_or_else(|| ui_msg::BAD_JSON.to_string());
+                if let Some(d) = d_guard.get(&u.id).cloned() {
+                    draft_out.insert(u.id, d);
+                }
+                fail.insert(u.id, msg);
+            }
+            return Ok(BatchOut {
+                ok,
+                fail,
+                drafts: draft_out,
+            });
+        }
+
+        if missing.len() < units.len() {
             let sub = translate_batch(
-                part,
-                client.clone(),
-                gcfg.clone(),
-                api_key.clone(),
-                src.clone(),
-                tgt.clone(),
-                style.clone(),
-                gate.clone(),
-                auto,
-                cancel.clone(),
-                budget.clone(),
-                keep.clone(),
-                why.clone(),
-                drafts.clone(),
+                missing, ctx_env, budget, depth + 1, keep, why, drafts,
             )
             .await?;
             ok.extend(sub.ok);
             fail.extend(sub.fail);
             draft_out.extend(sub.drafts);
+        } else {
+            let mid = units.len() / 2;
+            let mut left = units;
+            let right = left.split_off(mid);
+            let (ra, rb) = tokio::join!(
+                translate_batch(
+                    left,
+                    Arc::clone(&ctx_env),
+                    Arc::clone(&budget),
+                    depth + 1,
+                    Arc::clone(&keep),
+                    Arc::clone(&why),
+                    Arc::clone(&drafts),
+                ),
+                translate_batch(right, ctx_env, budget, depth + 1, keep, why, drafts)
+            );
+            let ra = ra?;
+            let rb = rb?;
+            ok.extend(ra.ok);
+            ok.extend(rb.ok);
+            fail.extend(ra.fail);
+            fail.extend(rb.fail);
+            draft_out.extend(ra.drafts);
+            draft_out.extend(rb.drafts);
         }
-        Ok(BatchOut { ok, fail, drafts: draft_out })
+        Ok(BatchOut {
+            ok,
+            fail,
+            drafts: draft_out,
+        })
     })
 }
 
@@ -590,17 +760,6 @@ fn emit_progress(
         } else {
             String::new()
         };
-        let batches: Vec<BatchProgress> = g
-            .act_batches
-            .iter()
-            .take(8)
-            .map(|(&bn, (cnt, t0, ph))| BatchProgress {
-                batch_no: bn,
-                count: *cnt,
-                phase: ph.clone(),
-                elapsed_sec: now.duration_since(*t0).as_secs(),
-            })
-            .collect();
         TranslationProgress {
             done: g.done_count + g.error_count,
             total,
@@ -612,10 +771,16 @@ fn emit_progress(
             phase: g.phase.clone(),
             wait_msg,
             thinking_warn: g.nb >= 3 && (g.tokens_out as f64) > (g.exp_out as f64) * 2.5,
-            batches,
+            batches: Vec::new(), // Avoid unused 4Hz cross-FFI marshaling
         }
     };
     f(snap);
+}
+
+#[derive(Clone)]
+enum FixMode {
+    Glossary,
+    Lang { tgt: String },
 }
 
 pub async fn run_translation(
@@ -631,26 +796,25 @@ pub async fn run_translation(
     if api_key.trim().is_empty() {
         return Err(RpgtlError::LlmFatal(ui_msg::NO_KEY.to_string()));
     }
-    let gcfg = storage.load_global_config()?;
-    let meta = storage.get_project(project_id)?;
-    let pcfg = storage.load_project_config(project_id)?;
-    let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
 
-    storage.skip_key_only_for_project(project_id)?;
-    let all = storage.entries_for_project(project_id)?;
-    let cats: Option<HashSet<String>> = opts.cats.map(|v| v.into_iter().collect());
-    let only: Option<HashSet<i64>> = opts.only_ids.map(|v| v.into_iter().collect());
-    let todo: Vec<EntryRecord> = all
-        .iter()
-        .filter(|e| {
-            matches!(e.status.as_str(), "pending" | "error" | "translating")
-                && cats.as_ref().map_or(true, |c| c.contains(&e.category))
-                && only.as_ref().map_or(true, |o| o.contains(&e.id))
-        })
-        .cloned()
-        .collect();
+    // Offload initial blocking SQLite reads/cleanup off Tokio's 2 async workers.
+    let st_init = storage.clone();
+    let pid_init = project_id.to_string();
+    let cancel_init = cancel.clone();
+    let (gcfg, meta, pcfg, all) = tokio::task::spawn_blocking(move || -> Result<_, RpgtlError> {
+        let gcfg = st_init.load_global_config()?;
+        let meta = st_init.get_project(&pid_init)?;
+        let pcfg = st_init.load_project_config(&pid_init)?;
+        st_init.skip_key_only_for_project_cancel(&pid_init, Some(&cancel_init))?;
+        if cancel_init.is_cancelled() {
+            return Ok((gcfg, meta, pcfg, Vec::new()));
+        }
+        let all = st_init.entries_for_project(&pid_init)?;
+        Ok((gcfg, meta, pcfg, all))
+    })
+    .await
+    .map_err(|e| RpgtlError::Io(e.to_string()))??;
 
-    let total_todo = todo.len() as u64;
     if cancel.is_cancelled() {
         return Ok(TranslationSummary {
             done: 0,
@@ -662,23 +826,37 @@ pub async fn run_translation(
         });
     }
 
-    let eff = if gcfg.auto {
-        auto_tune(&todo, &gcfg)
-    } else {
-        TunedParams {
-            batch_size: gcfg.batch_size.max(1) as usize,
-            max_chars: gcfg.max_chars.max(200) as usize,
-            concurrency: gcfg.concurrency.clamp(1, 12) as usize,
-            delay_ms: gcfg.delay,
-        }
-    };
+    let req_ctx = Arc::new(
+        PreparedRequestCtx::build(&gcfg, &meta.src, &meta.tgt, &pcfg.style)
+            .map_err(LlmErrDetail::into_rpgtl_error)?,
+    );
+    let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+    let cached_measurer = measurer.map(CachedTextMeasurer::new);
+    let eff_measurer: Option<&dyn TextMeasurer> = cached_measurer
+        .as_ref()
+        .map(|m| m as &dyn TextMeasurer);
 
-    let gl = parse_glossary(&pcfg.glossary);
-    let cn = parse_notes(&pcfg.char_notes);
-    let pos_map: HashMap<i64, usize> = all.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+    let cats: Option<HashSet<String>> = opts.cats.map(|v| v.into_iter().collect());
+    let only: Option<HashSet<i64>> = opts.only_ids.map(|v| v.into_iter().collect());
 
+    let mut pos_map: HashMap<i64, usize> = HashMap::with_capacity(all.len());
     let mut tm: HashMap<String, (String, String)> = HashMap::new();
-    for e in &all {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut g_idx: HashMap<&str, usize> = HashMap::new();
+    let mut total_todo = 0u64;
+
+    for (idx, e) in all.iter().enumerate() {
+        if (idx & 255) == 0 && cancel.is_cancelled() {
+            return Ok(TranslationSummary {
+                done: 0,
+                error: 0,
+                cached: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                stopped: true,
+            });
+        }
+        pos_map.insert(e.id, idx);
         if e.original.chars().count() <= 120
             && !e.translation.trim().is_empty()
             && (e.status == "done" || e.status == "edited")
@@ -686,90 +864,181 @@ pub async fn run_translation(
             tm.entry(sim_norm(&e.original))
                 .or_insert_with(|| (e.original.clone(), e.translation.clone()));
         }
-    }
-
-    let mut groups: Vec<(String, Vec<EntryRecord>)> = Vec::new();
-    let mut g_idx: HashMap<String, usize> = HashMap::new();
-    for e in todo {
-        if let Some(&idx) = g_idx.get(&e.original) {
-            groups[idx].1.push(e);
-        } else {
-            g_idx.insert(e.original.clone(), groups.len());
-            groups.push((e.original.clone(), vec![e]));
+        if matches!(e.status.as_str(), "pending" | "error" | "translating")
+            && cats.as_ref().map_or(true, |c| c.contains(&e.category))
+            && only.as_ref().map_or(true, |o| o.contains(&e.id))
+        {
+            total_todo += 1;
+            if let Some(&gi) = g_idx.get(e.original.as_str()) {
+                groups[gi].1.push(idx);
+            } else {
+                g_idx.insert(e.original.as_str(), groups.len());
+                groups.push((e.original.clone(), vec![idx]));
+            }
         }
     }
 
-    let mut units = Vec::new();
+    let gl_raw = parse_glossary(&pcfg.glossary);
+    let gl = GlossaryMatcher::new(&gl_raw);
+    let cn = parse_notes(&pcfg.char_notes);
+
     let mut hit_updates: Vec<(i64, String, String, String, bool)> = Vec::new();
-    let mut cands = Vec::new();
-    for (orig, ents) in groups {
-        if let Some((_, gl_to)) = gl.iter().find(|(a, _)| a.eq_ignore_ascii_case(orig.trim())) {
-            for e in ents {
-                hit_updates.push((e.id, gl_to.clone(), "done".to_string(), String::new(), false));
+    let mut cands = Vec::with_capacity(groups.len());
+    let mut mask_cache: HashMap<String, MaskedText> = HashMap::new();
+    let mut unique_chars = 0usize;
+
+    for (gi, (orig, idxs)) in groups.into_iter().enumerate() {
+        if (gi & 127) == 0 && cancel.is_cancelled() {
+            return Ok(TranslationSummary {
+                done: 0,
+                error: 0,
+                cached: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                stopped: true,
+            });
+        }
+        if let Some(gl_to) = gl.exact_match(&orig) {
+            for idx in idxs {
+                let e = &all[idx];
+                hit_updates.push((e.id, gl_to.to_string(), "done".to_string(), String::new(), false));
             }
             continue;
         }
-        let sp = ents[0].speaker.clone();
-        let terms = terms_for(&gl, &format!("{orig}\n{sp}"));
-        let notes = notes_for(&cn, &sp);
+        let sp = all[idxs[0]].speaker.as_str();
+        let terms = if sp.is_empty() {
+            gl.terms_for(&orig)
+        } else {
+            let mut combined = String::with_capacity(orig.len() + 1 + sp.len());
+            combined.push_str(&orig);
+            combined.push('\n');
+            combined.push_str(sp);
+            gl.terms_for(&combined)
+        };
+        let notes = notes_for(&cn, sp);
         let key = cache_key(&meta.src, &meta.tgt, &gcfg.model, &orig, &terms, &notes);
-        cands.push((orig, ents, terms, notes, key));
+        cands.push((orig, idxs, terms, notes, key));
     }
 
     let keys: Vec<String> = cands.iter().map(|x| x.4.clone()).collect();
-    let cached_vals = storage.cache_get_many(&keys)?;
+    let st_cache = storage.clone();
+    let cancel_cache = cancel.clone();
+    let cached_vals = tokio::task::spawn_blocking(move || {
+        st_cache.cache_get_many_cancel(&keys, Some(&cancel_cache))
+    })
+    .await
+    .map_err(|e| RpgtlError::Io(e.to_string()))??;
+
+    if cancel.is_cancelled() {
+        return Ok(TranslationSummary {
+            done: 0,
+            error: 0,
+            cached: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            stopped: true,
+        });
+    }
+
+    // Filter TM entries lazily once per unique match rather than re-masking per candidate.
+    let mut tm_clean_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut units = Vec::new();
     let mut uid = 0i64;
-    for ((orig, ents, terms, notes, key), cached) in cands.into_iter().zip(cached_vals.into_iter()) {
+    for (ci, ((orig, idxs, terms, notes, key), cached)) in
+        cands.into_iter().zip(cached_vals.into_iter()).enumerate()
+    {
+        if (ci & 63) == 0 && cancel.is_cancelled() {
+            return Ok(TranslationSummary {
+                done: 0,
+                error: 0,
+                cached: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                stopped: true,
+            });
+        }
         if let Some(c_txt) = cached {
             if cache_ok(&c_txt, &orig, &meta.tgt) {
-                for e in ents {
+                for idx in idxs {
+                    let e = &all[idx];
                     hit_updates.push((e.id, c_txt.clone(), "done".to_string(), String::new(), false));
                 }
                 continue;
             }
         }
-        let masked = mask_text(&orig);
-        let e0 = &ents[0];
+        let masked = mask_cache
+            .entry(orig.clone())
+            .or_insert_with(|| mask_text(&orig))
+            .clone();
+        unique_chars += masked.text.chars().count();
+
+        let e0 = &all[idxs[0]];
         let p = *pos_map.get(&e0.id).unwrap_or(&0);
         let ctx: Vec<String> = if matches!(e0.category.as_str(), "dialog" | "scroll" | "choice") {
             all[p.saturating_sub(3)..p]
                 .iter()
                 .filter(|x| x.file == e0.file)
-                .map(|x| mask_text(&x.original).text.chars().take(200).collect())
+                .map(|x| {
+                    let xm = mask_cache
+                        .entry(x.original.clone())
+                        .or_insert_with(|| mask_text(&x.original));
+                    xm.text.chars().take(200).collect()
+                })
                 .collect()
         } else {
             Vec::new()
         };
         let similar = if orig.chars().count() <= 120 {
-            tm.get(&sim_norm(&orig)).and_then(|(rf, rt)| {
-                if rf != &orig && mask_text(rf).tokens.is_empty() && mask_text(rt).tokens.is_empty() {
-                    Some((
-                        rf.chars().take(160).collect(),
-                        rt.chars().take(160).collect(),
-                    ))
+            let norm = sim_norm(&orig);
+            if let Some((rf, rt)) = tm.get(&norm) {
+                if rf != &orig {
+                    let entry = tm_clean_cache.entry(norm).or_insert_with(|| {
+                        if mask_text(rf).tokens.is_empty() && mask_text(rt).tokens.is_empty() {
+                            Some((rf.chars().take(160).collect(), rt.chars().take(160).collect()))
+                        } else {
+                            None
+                        }
+                    });
+                    entry.clone()
                 } else {
                     None
                 }
-            })
+            } else {
+                None
+            }
         } else {
             None
         };
-        let limit = ents
-            .iter()
-            .filter_map(|x| limit_for(&x.kind(), &x.category, &x.path(), x.has_face(), &ecfg, measurer))
-            .fold(None, |acc: Option<(usize, usize)>, l| {
-                Some(match acc {
+
+        let mut limit: Option<(usize, usize)> = None;
+        let mut max_chars = 0usize;
+        let mut ents = Vec::with_capacity(idxs.len());
+        for idx in idxs {
+            let x = &all[idx];
+            let pp = x.parsed_payload();
+            if let Some(l) = limit_for(&pp.kind, &x.category, &pp.path, pp.has_face(), &ecfg, eff_measurer) {
+                limit = Some(match limit {
                     Some((al, als)) => (al.min(l.line), als.min(l.lines)),
                     None => (l.line, l.lines),
-                })
-            });
-        let max_chars = ents
-            .iter()
-            .map(|x| label_limit(&x.kind(), &x.category, &x.original, &pcfg))
-            .filter(|&v| v > 0)
-            .min()
-            .unwrap_or(0);
-        let must = terms_for(&gl, &orig);
+                });
+            }
+            let lc = label_limit(&pp.kind, &x.category, &x.original, &pcfg);
+            if lc > 0 && (max_chars == 0 || lc < max_chars) {
+                max_chars = lc;
+            }
+            ents.push(x.clone());
+        }
+        // Derive `must` directly from already-matched `terms` (avoiding a second O(G) scan).
+        let must = if e0.speaker.is_empty() {
+            terms.clone()
+        } else {
+            let orig_low = orig.to_lowercase();
+            terms
+                .iter()
+                .filter(|(a, _)| orig_low.contains(&a.to_lowercase()))
+                .cloned()
+                .collect()
+        };
         units.push(WorkUnit {
             id: uid,
             key,
@@ -788,14 +1057,29 @@ pub async fn run_translation(
         uid += 1;
     }
 
+    let eff = if gcfg.auto {
+        auto_tune_from_stats(units.len(), unique_chars, &gcfg)
+    } else {
+        TunedParams {
+            batch_size: gcfg.batch_size.max(1) as usize,
+            max_chars: gcfg.max_chars.max(200) as usize,
+            concurrency: gcfg.concurrency.clamp(1, 12) as usize,
+            delay_ms: gcfg.delay,
+        }
+    };
+
     let cached_count = hit_updates.len() as u64;
     if !hit_updates.is_empty() {
-        storage.update_entries_batch(&hit_updates)?;
+        let st_hits = storage.clone();
+        tokio::task::spawn_blocking(move || st_hits.update_entries_batch(&hit_updates))
+            .await
+            .map_err(|e| RpgtlError::Io(e.to_string()))??;
     }
 
     let t_start = Instant::now();
     let gate = Arc::new(Mutex::new(SharedGate {
         until: None,
+        next_slot: None,
         pace_ms: 0,
         cur_conc: eff.concurrency,
         max_conc: eff.concurrency,
@@ -808,29 +1092,36 @@ pub async fn run_translation(
         done_count: cached_count,
         error_count: 0,
         streak: 0,
-        act_batches: HashMap::new(),
         next_bn: 0,
         phase: String::new(),
         recent_completions: VecDeque::new(),
         last_emit: t_start - Duration::from_secs(10),
     }));
 
-    let unit_by_id: HashMap<i64, WorkUnit> = units.iter().map(|u| (u.id, u.clone())).collect();
+    let unit_by_id: Arc<HashMap<i64, WorkUnit>> =
+        Arc::new(units.iter().map(|u| (u.id, u.clone())).collect());
     let cur_text: Arc<Mutex<HashMap<i64, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let gcfg_arc = Arc::new(gcfg.clone());
-    let api_arc = Arc::new(api_key.to_string());
-    let src_arc = Arc::new(meta.src.clone());
-    let tgt_arc = Arc::new(meta.tgt.clone());
-    let style_arc = Arc::new(pcfg.style.clone());
     let shared_client = Arc::new(client.clone_shared());
-    let batches = make_batches(&units, eff.batch_size, eff.max_chars);
+    let ctx_env = Arc::new(BatchCtx {
+        client: Arc::clone(&shared_client),
+        gcfg: Arc::clone(&gcfg_arc),
+        req_ctx,
+        api_key: Arc::new(api_key.to_string()),
+        gate: Arc::clone(&gate),
+        auto: gcfg.auto,
+        split_sem: Arc::new(Semaphore::new(eff.concurrency.max(1))),
+        cancel: cancel.clone(),
+    });
 
+    let mut batches_iter = make_batches(&units, eff.batch_size, eff.max_chars)
+        .into_iter()
+        .peekable();
     let mut fatal_err: Option<LlmErrDetail> = None;
-    let mut b_idx = 0usize;
     let mut cur_futures = tokio::task::JoinSet::new();
 
     loop {
-        while fatal_err.is_none() && !cancel.is_cancelled() && b_idx < batches.len() {
+        while fatal_err.is_none() && !cancel.is_cancelled() && batches_iter.peek().is_some() {
             let can_launch = {
                 let g = gate.lock().unwrap();
                 g.active < g.cur_conc
@@ -838,47 +1129,33 @@ pub async fn run_translation(
             if !can_launch {
                 break;
             }
-            let batch = batches[b_idx].clone();
-            b_idx += 1;
-            let bn = {
+            let batch = batches_iter.next().unwrap();
+            let exp_out_batch: u64 = batch
+                .iter()
+                .map(|u| u.masked.text.chars().count() as u64 + 5)
+                .sum();
+            {
                 let mut g = gate.lock().unwrap();
                 g.active += 1;
                 g.next_bn += 1;
-                let bn = g.next_bn;
-                g.act_batches.insert(bn, (batch.len() as u32, Instant::now(), "menerjemahkan".to_string()));
-                bn
-            };
-            let sc = shared_client.clone();
-            let gc = gcfg_arc.clone();
-            let ak = api_arc.clone();
-            let sr = src_arc.clone();
-            let tg = tgt_arc.clone();
-            let st_s = style_arc.clone();
-            let gt = gate.clone();
-            let ct = cancel.clone();
+            }
+            let env = Arc::clone(&ctx_env);
+            let gt = Arc::clone(&gate);
             let st_db = storage.clone();
-            let cur_t = cur_text.clone();
-            let ub = unit_by_id.clone();
-            let auto = gcfg.auto;
+            let cur_t = Arc::clone(&cur_text);
+            let ub = Arc::clone(&unit_by_id);
 
             cur_futures.spawn(async move {
                 let keep = Arc::new(Mutex::new(HashMap::new()));
                 let why = Arc::new(Mutex::new(HashMap::new()));
                 let drafts = Arc::new(Mutex::new(HashMap::new()));
-                let budget = Arc::new(Mutex::new(12i32));
+                let budget = Arc::new(AtomicI32::new(12));
                 let res = translate_batch(
-                    batch.clone(),
-                    sc,
-                    gc,
-                    ak,
-                    sr,
-                    tg,
-                    st_s,
-                    gt.clone(),
-                    auto,
-                    ct,
+                    batch,
+                    env,
                     budget,
-                    keep.clone(),
+                    0,
+                    Arc::clone(&keep),
                     why,
                     drafts,
                 )
@@ -889,14 +1166,27 @@ pub async fn run_translation(
                         let mut updates = Vec::new();
                         let mut cache_items = Vec::new();
                         let ok_len = out.ok.len();
+                        let mut cur_entries = Vec::with_capacity(ok_len);
                         for (id, masked_tr) in out.ok {
                             if let Some(u) = ub.get(&id) {
                                 let (_, full_tr) = unmask_full(&masked_tr, &u.masked);
-                                cur_t.lock().unwrap().insert(id, masked_tr);
+                                cur_entries.push((id, masked_tr));
                                 cache_items.push((u.key.clone(), full_tr.clone()));
                                 for e in &u.entries {
-                                    updates.push((e.id, full_tr.clone(), "done".to_string(), String::new(), false));
+                                    updates.push((
+                                        e.id,
+                                        full_tr.clone(),
+                                        "done".to_string(),
+                                        String::new(),
+                                        false,
+                                    ));
                                 }
+                            }
+                        }
+                        if !cur_entries.is_empty() {
+                            let mut ct = cur_t.lock().unwrap();
+                            for (id, masked_tr) in cur_entries {
+                                ct.insert(id, masked_tr);
                             }
                         }
                         let mut fail_n = 0u64;
@@ -919,30 +1209,36 @@ pub async fn run_translation(
                                     } else {
                                         e.translation.clone()
                                     };
-                                    updates.push((e.id, tr, "error".to_string(), msg.clone(), false));
+                                    updates.push((
+                                        e.id,
+                                        tr,
+                                        "error".to_string(),
+                                        msg.clone(),
+                                        false,
+                                    ));
                                     fail_n += 1;
                                 }
                             }
                         }
                         let done_n = updates.len() as u64 - fail_n;
-                        if !cache_items.is_empty() {
-                            if let Err(dbe) = st_db.cache_put_many(&cache_items) {
-                                return Err(LlmErrDetail::fatal(dbe.to_string()));
-                            }
-                        }
-                        if !updates.is_empty() {
-                            if let Err(dbe) = st_db.update_entries_batch(&updates) {
+                        if !cache_items.is_empty() || !updates.is_empty() {
+                            let db_res = tokio::task::spawn_blocking(move || {
+                                st_db.cache_put_and_update_entries(&cache_items, &updates)
+                            })
+                            .await
+                            .map_err(|e| LlmErrDetail::fatal(e.to_string()))?;
+                            if let Err(dbe) = db_res {
                                 return Err(LlmErrDetail::fatal(dbe.to_string()));
                             }
                         }
                         let mut g = gt.lock().unwrap();
                         g.active = g.active.saturating_sub(1);
-                        g.act_batches.remove(&bn);
-                        g.exp_out += batch.iter().map(|u| u.masked.text.chars().count() as u64 + 5).sum::<u64>();
+                        g.exp_out += exp_out_batch;
                         g.nb += 1;
                         g.done_count += done_n;
                         g.error_count += fail_n;
-                        g.recent_completions.push_back((Instant::now(), done_n + fail_n));
+                        g.recent_completions
+                            .push_back((Instant::now(), done_n + fail_n));
                         g.streak = if ok_len > 0 { 0 } else { g.streak + 1 };
                         if g.streak >= 3 {
                             return Err(LlmErrDetail::fatal(ui_msg::TOO_MANY));
@@ -950,7 +1246,6 @@ pub async fn run_translation(
                         Ok(())
                     }
                     Err(e) => {
-                        // Flush any entries that succeeded before abort/fatal error.
                         let saved: Vec<(i64, String)> = keep.lock().unwrap().drain().collect();
                         if !saved.is_empty() {
                             let mut updates = Vec::new();
@@ -961,13 +1256,22 @@ pub async fn run_translation(
                                     let (_, full_tr) = unmask_full(&masked_tr, &u.masked);
                                     cache_items.push((u.key.clone(), full_tr.clone()));
                                     for e in &u.entries {
-                                        updates.push((e.id, full_tr.clone(), "done".to_string(), String::new(), false));
+                                        updates.push((
+                                            e.id,
+                                            full_tr.clone(),
+                                            "done".to_string(),
+                                            String::new(),
+                                            false,
+                                        ));
                                         saved_n += 1;
                                     }
                                 }
                             }
-                            if st_db.cache_put_many(&cache_items).is_ok()
-                                && st_db.update_entries_batch(&updates).is_ok()
+                            if tokio::task::spawn_blocking(move || {
+                                st_db.cache_put_and_update_entries(&cache_items, &updates)
+                            })
+                            .await
+                            .is_ok_and(|r| r.is_ok())
                             {
                                 let mut g = gt.lock().unwrap();
                                 g.done_count += saved_n;
@@ -975,12 +1279,11 @@ pub async fn run_translation(
                         }
                         let mut g = gt.lock().unwrap();
                         g.active = g.active.saturating_sub(1);
-                        g.act_batches.remove(&bn);
                         Err(e)
                     }
                 }
             });
-            if eff.delay_ms > 0 && b_idx < batches.len() {
+            if eff.delay_ms > 0 && batches_iter.peek().is_some() {
                 let _ = sleep_cancel(eff.delay_ms, &cancel).await;
             }
         }
@@ -998,7 +1301,6 @@ pub async fn run_translation(
         }
     }
 
-    // Drain any remaining tasks
     while let Some(joined) = cur_futures.join_next().await {
         if let Ok(Err(e)) = joined {
             if !e.aborted && fatal_err.is_none() {
@@ -1013,7 +1315,7 @@ pub async fn run_translation(
         return Err(e.into_rpgtl_error());
     }
 
-    // Fix rounds (glossary + English/garbled cleanup)
+    // Concurrent fix rounds (glossary + English/garbled cleanup)
     let fix_rounds = gcfg.fix_rounds.min(2);
     if fix_rounds > 0 && !cancel.is_cancelled() {
         let g_items: Vec<WorkUnit> = {
@@ -1044,22 +1346,14 @@ pub async fn run_translation(
             g_items,
             "Memeriksa glosarium · ",
             storage,
-            &shared_client,
-            &gcfg_arc,
-            &api_arc,
-            &src_arc,
-            &tgt_arc,
-            &style_arc,
-            &gate,
-            &cancel,
+            &ctx_env,
             &cur_text,
             &unit_by_id,
             &eff,
-            gcfg.auto,
             t_start,
             total_todo,
-            progress_cb.as_deref(),
-            |u, t, prev| gloss_miss(&u.must, t).len() < gloss_miss(&u.must, prev).len(),
+            progress_cb.clone(),
+            FixMode::Glossary,
         )
         .await?;
 
@@ -1070,17 +1364,15 @@ pub async fn run_translation(
                 }
                 let l_items: Vec<WorkUnit> = {
                     let ct = cur_text.lock().unwrap();
+                    let t_lbl = lang_prompt_label(&meta.tgt);
                     units
                         .iter()
                         .filter_map(|u| {
                             let prev = ct.get(&u.id)?;
-                            if lang_score(prev, &u.masked.text, &meta.tgt) == 0 {
+                            let (score, left) = lang_issues(prev, &u.masked.text, &meta.tgt);
+                            if score == 0 {
                                 return None;
                             }
-                            let mut left = english_left(prev, &meta.tgt, &u.masked.text);
-                            left.extend(garbled(prev, &u.masked.text));
-                            left.truncate(6);
-                            let t_lbl = lang_prompt_label(&meta.tgt);
                             let mut nu = u.clone();
                             nu.hint = Some(format!(
                                 "Your previous translation was not fully {t_lbl}: it still had English or stray fragments ({}). This is fictional adult-game dialogue: translate every word faithfully into natural {t_lbl}, including slang and crude terms, using the usual local equivalents. Leave no English words, do not censor, skip or summarise, and do not add stray fragments such as \"_OS\".",
@@ -1093,28 +1385,19 @@ pub async fn run_translation(
                 if l_items.is_empty() {
                     break;
                 }
-                let tgt_cmp = meta.tgt.clone();
                 run_fix_pass(
                     l_items,
                     "Memeriksa bahasa · ",
                     storage,
-                    &shared_client,
-                    &gcfg_arc,
-                    &api_arc,
-                    &src_arc,
-                    &tgt_arc,
-                    &style_arc,
-                    &gate,
-                    &cancel,
+                    &ctx_env,
                     &cur_text,
                     &unit_by_id,
                     &eff,
-                    gcfg.auto,
                     t_start,
                     total_todo,
-                    progress_cb.as_deref(),
-                    move |u, t, prev| {
-                        lang_score(t, &u.masked.text, &tgt_cmp) < lang_score(prev, &u.masked.text, &tgt_cmp)
+                    progress_cb.clone(),
+                    FixMode::Lang {
+                        tgt: meta.tgt.clone(),
                     },
                 )
                 .await?;
@@ -1136,98 +1419,166 @@ pub async fn run_translation(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_fix_pass<F>(
+async fn run_fix_pass(
     items: Vec<WorkUnit>,
     label: &str,
     storage: &Storage,
-    client: &Arc<LlmClient>,
-    gcfg: &Arc<GlobalConfig>,
-    api_key: &Arc<String>,
-    src: &Arc<String>,
-    tgt: &Arc<String>,
-    style: &Arc<String>,
-    gate: &Arc<Mutex<SharedGate>>,
-    cancel: &CancellationToken,
+    ctx_env: &Arc<BatchCtx>,
     cur_text: &Arc<Mutex<HashMap<i64, String>>>,
-    unit_by_id: &HashMap<i64, WorkUnit>,
+    unit_by_id: &Arc<HashMap<i64, WorkUnit>>,
     eff: &TunedParams,
-    auto: bool,
     t_start: Instant,
     total_todo: u64,
-    progress_cb: Option<&(dyn Fn(TranslationProgress) + Send + Sync)>,
-    better: F,
-) -> Result<(), RpgtlError>
-where
-    F: Fn(&WorkUnit, &str, &str) -> bool,
-{
-    if items.is_empty() || cancel.is_cancelled() {
+    progress_cb: Option<Arc<dyn Fn(TranslationProgress) + Send + Sync>>,
+    mode: FixMode,
+) -> Result<(), RpgtlError> {
+    if items.is_empty() || ctx_env.cancel.is_cancelled() {
         return Ok(());
     }
     {
-        let mut g = gate.lock().unwrap();
+        let mut g = ctx_env.gate.lock().unwrap();
         g.phase = label.to_string();
+        g.active = 0;
+        g.streak = 0;
     }
-    emit_progress(gate, total_todo, t_start, progress_cb, true);
-    for batch in make_batches(&items, eff.batch_size, eff.max_chars) {
-        if cancel.is_cancelled() {
+    emit_progress(
+        &ctx_env.gate,
+        total_todo,
+        t_start,
+        progress_cb.as_deref(),
+        true,
+    );
+
+    let mut batches_iter = make_batches_owned(items, eff.batch_size, eff.max_chars)
+        .into_iter()
+        .peekable();
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut fatal_err: Option<LlmErrDetail> = None;
+
+    loop {
+        while fatal_err.is_none()
+            && !ctx_env.cancel.is_cancelled()
+            && batches_iter.peek().is_some()
+        {
+            let can_launch = {
+                let g = ctx_env.gate.lock().unwrap();
+                g.active < g.cur_conc
+            };
+            if !can_launch {
+                break;
+            }
+            let batch = batches_iter.next().unwrap();
+            {
+                let mut g = ctx_env.gate.lock().unwrap();
+                g.active += 1;
+            }
+            let env = Arc::clone(ctx_env);
+            let st_db = storage.clone();
+            let cur_t = Arc::clone(cur_text);
+            let ub = Arc::clone(unit_by_id);
+            let mode_c = mode.clone();
+            join_set.spawn(async move {
+                let keep = Arc::new(Mutex::new(HashMap::new()));
+                let why = Arc::new(Mutex::new(HashMap::new()));
+                let drafts = Arc::new(Mutex::new(HashMap::new()));
+                let budget = Arc::new(AtomicI32::new(12));
+                let res = translate_batch(batch, Arc::clone(&env), budget, 0, keep, why, drafts).await;
+                match res {
+                    Ok(out) => {
+                        let mut updates = Vec::new();
+                        let mut cache_items = Vec::new();
+                        let mut accepted = 0usize;
+                        {
+                            let mut ct = cur_t.lock().unwrap();
+                            for (id, t) in out.ok {
+                                let Some(u) = ub.get(&id) else {
+                                    continue;
+                                };
+                                let Some(prev) = ct.get(&id) else {
+                                    continue;
+                                };
+                                let improved = match mode_c {
+                                    FixMode::Glossary => {
+                                        gloss_miss_count(&u.must, &t)
+                                            < gloss_miss_count(&u.must, prev)
+                                    }
+                                    FixMode::Lang { ref tgt } => {
+                                        lang_score(&t, &u.masked.text, tgt)
+                                            < lang_score(prev, &u.masked.text, tgt)
+                                    }
+                                };
+                                if !improved {
+                                    continue;
+                                }
+                                accepted += 1;
+                                ct.insert(id, t.clone());
+                                let (_, full_tr) = unmask_full(&t, &u.masked);
+                                cache_items.push((u.key.clone(), full_tr.clone()));
+                                for e in &u.entries {
+                                    updates.push((
+                                        e.id,
+                                        full_tr.clone(),
+                                        "done".to_string(),
+                                        String::new(),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                        if !cache_items.is_empty() || !updates.is_empty() {
+                            let db_res = tokio::task::spawn_blocking(move || {
+                                st_db.cache_put_and_update_entries(&cache_items, &updates)
+                            })
+                            .await
+                            .map_err(|e| LlmErrDetail::fatal(e.to_string()))?;
+                            if let Err(dbe) = db_res {
+                                return Err(LlmErrDetail::fatal(dbe.to_string()));
+                            }
+                        }
+                        let mut g = env.gate.lock().unwrap();
+                        g.active = g.active.saturating_sub(1);
+                        g.streak = if accepted > 0 { 0 } else { g.streak + 1 };
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let mut g = env.gate.lock().unwrap();
+                        g.active = g.active.saturating_sub(1);
+                        Err(e)
+                    }
+                }
+            });
+            if eff.delay_ms > 0 && batches_iter.peek().is_some() {
+                let _ = sleep_cancel(eff.delay_ms, &ctx_env.cancel).await;
+            }
+        }
+        if let Some(joined) = join_set.join_next().await {
+            if let Ok(Err(e)) = joined {
+                if e.fatal && fatal_err.is_none() {
+                    fatal_err = Some(e);
+                    ctx_env.cancel.cancel();
+                }
+            }
+            emit_progress(
+                &ctx_env.gate,
+                total_todo,
+                t_start,
+                progress_cb.as_deref(),
+                false,
+            );
+        } else {
             break;
         }
-        let keep = Arc::new(Mutex::new(HashMap::new()));
-        let why = Arc::new(Mutex::new(HashMap::new()));
-        let drafts = Arc::new(Mutex::new(HashMap::new()));
-        let budget = Arc::new(Mutex::new(12i32));
-        match translate_batch(
-            batch,
-            client.clone(),
-            gcfg.clone(),
-            api_key.clone(),
-            src.clone(),
-            tgt.clone(),
-            style.clone(),
-            gate.clone(),
-            auto,
-            cancel.clone(),
-            budget,
-            keep,
-            why,
-            drafts,
-        )
-        .await
-        {
-            Ok(out) => {
-                let mut updates = Vec::new();
-                let mut cache_items = Vec::new();
-                for (id, t) in out.ok {
-                    let Some(u) = unit_by_id.get(&id) else {
-                        continue;
-                    };
-                    let prev = cur_text.lock().unwrap().get(&id).cloned();
-                    let Some(prev) = prev else {
-                        continue;
-                    };
-                    if !better(u, &t, &prev) {
-                        continue;
-                    }
-                    cur_text.lock().unwrap().insert(id, t.clone());
-                    let (_, full_tr) = unmask_full(&t, &u.masked);
-                    cache_items.push((u.key.clone(), full_tr.clone()));
-                    for e in &u.entries {
-                        updates.push((e.id, full_tr.clone(), "done".to_string(), String::new(), false));
-                    }
-                }
-                if !cache_items.is_empty() {
-                    storage.cache_put_many(&cache_items)?;
-                }
-                if !updates.is_empty() {
-                    storage.update_entries_batch(&updates)?;
-                }
+    }
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(Err(e)) = joined {
+            if e.fatal && fatal_err.is_none() {
+                fatal_err = Some(e);
+                ctx_env.cancel.cancel();
             }
-            Err(e) if e.fatal => {
-                cancel.cancel();
-                return Err(e.into_rpgtl_error());
-            }
-            Err(_) => {}
         }
+    }
+    if let Some(e) = fatal_err {
+        return Err(e.into_rpgtl_error());
     }
     Ok(())
 }
@@ -1240,21 +1591,40 @@ pub async fn retranslate_entry(
     api_key: &str,
     measurer: Option<&dyn TextMeasurer>,
 ) -> Result<String, RpgtlError> {
-    let gcfg = storage.load_global_config()?;
-    let meta = storage.get_project(project_id)?;
-    let pcfg = storage.load_project_config(project_id)?;
-    let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-    let e = storage
-        .get_entry_by_id(project_id, entry_id)?
-        .ok_or_else(|| RpgtlError::InvalidInput("Entri tidak ditemukan".to_string()))?;
+    let st_r = storage.clone();
+    let pid_r = project_id.to_string();
+    let (gcfg, meta, pcfg, e) = tokio::task::spawn_blocking(move || -> Result<_, RpgtlError> {
+        let gcfg = st_r.load_global_config()?;
+        let meta = st_r.get_project(&pid_r)?;
+        let pcfg = st_r.load_project_config(&pid_r)?;
+        let e = st_r
+            .get_entry_by_id(&pid_r, entry_id)?
+            .ok_or_else(|| RpgtlError::InvalidInput("Entri tidak ditemukan".to_string()))?;
+        Ok((gcfg, meta, pcfg, e))
+    })
+    .await
+    .map_err(|e| RpgtlError::Io(e.to_string()))??;
 
-    let gl = parse_glossary(&pcfg.glossary);
+    let req_ctx = Arc::new(
+        PreparedRequestCtx::build(&gcfg, &meta.src, &meta.tgt, &pcfg.style)
+            .map_err(LlmErrDetail::into_rpgtl_error)?,
+    );
+    let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+    let gl_raw = parse_glossary(&pcfg.glossary);
+    let gl = GlossaryMatcher::new(&gl_raw);
     let cn = parse_notes(&pcfg.char_notes);
-    let terms = terms_for(&gl, &format!("{}\n{}", e.original, e.speaker));
+    let terms = if e.speaker.is_empty() {
+        gl.terms_for(&e.original)
+    } else {
+        gl.terms_for(&format!("{}\n{}", e.original, e.speaker))
+    };
     let notes = notes_for(&cn, &e.speaker);
     let key = cache_key(&meta.src, &meta.tgt, &gcfg.model, &e.original, &terms, &notes);
     let masked = mask_text(&e.original);
-    let lim = limit_for(&e.kind(), &e.category, &e.path(), e.has_face(), &ecfg, measurer).map(|l| (l.line, l.lines));
+    let pp = e.parsed_payload();
+    let lim = limit_for(&pp.kind, &e.category, &pp.path, pp.has_face(), &ecfg, measurer)
+        .map(|l| (l.line, l.lines));
+    let must = gl.terms_for(&masked.text);
     let u0 = WorkUnit {
         id: 0,
         key: key.clone(),
@@ -1263,7 +1633,7 @@ pub async fn retranslate_entry(
         entries: vec![e],
         terms,
         notes,
-        must: terms_for(&gl, &masked.text),
+        must,
         similar: None,
         hint: None,
         limit: lim,
@@ -1274,6 +1644,7 @@ pub async fn retranslate_entry(
     let shared_client = Arc::new(client.clone_shared());
     let gate = Arc::new(Mutex::new(SharedGate {
         until: None,
+        next_slot: None,
         pace_ms: 0,
         cur_conc: 1,
         max_conc: 1,
@@ -1286,25 +1657,26 @@ pub async fn retranslate_entry(
         done_count: 0,
         error_count: 0,
         streak: 0,
-        act_batches: HashMap::new(),
         next_bn: 0,
         phase: String::new(),
         recent_completions: VecDeque::new(),
         last_emit: Instant::now(),
     }));
-    let cancel = CancellationToken::new();
-    let res = translate_batch(
-        vec![u0.clone()],
-        shared_client.clone(),
-        Arc::new(gcfg),
-        Arc::new(api_key.to_string()),
-        Arc::new(meta.src),
-        Arc::new(meta.tgt),
-        Arc::new(pcfg.style),
+    let ctx_env = Arc::new(BatchCtx {
+        client: Arc::clone(&shared_client),
+        gcfg: Arc::new(gcfg),
+        req_ctx,
+        api_key: Arc::new(api_key.to_string()),
         gate,
-        false,
-        cancel,
-        Arc::new(Mutex::new(12)),
+        auto: false,
+        split_sem: Arc::new(Semaphore::new(1)),
+        cancel: CancellationToken::new(),
+    });
+    let res = translate_batch(
+        vec![u0],
+        ctx_env,
+        Arc::new(AtomicI32::new(12)),
+        0,
         Arc::new(Mutex::new(HashMap::new())),
         Arc::new(Mutex::new(HashMap::new())),
         Arc::new(Mutex::new(HashMap::new())),
@@ -1314,37 +1686,68 @@ pub async fn retranslate_entry(
     client.sync_from_shared(&shared_client);
 
     let Some(masked_tr) = res.ok.get(&0) else {
-        let msg = res.fail.get(&0).cloned().unwrap_or_else(|| ui_msg::BAD_JSON.to_string());
+        let msg = res
+            .fail
+            .get(&0)
+            .cloned()
+            .unwrap_or_else(|| ui_msg::BAD_JSON.to_string());
         return Err(RpgtlError::LlmTransient(msg));
     };
     let (_, full_tr) = unmask_full(masked_tr, &masked);
-    storage.set_entry_translation_status(entry_id, &full_tr, "done", "", false)?;
-    storage.cache_put_many(&[(key, full_tr.clone())])?;
+    let st_w = storage.clone();
+    let full_c = full_tr.clone();
+    tokio::task::spawn_blocking(move || {
+        st_w.cache_put_and_update_entries(
+            &[(key, full_c.clone())],
+            &[(entry_id, full_c, "done".to_string(), String::new(), false)],
+        )
+    })
+    .await
+    .map_err(|e| RpgtlError::Io(e.to_string()))??;
     Ok(full_tr)
 }
 
-pub fn mark_retranslate(storage: &Storage, project_id: &str, ids: &[i64]) -> Result<(u64, u64), RpgtlError> {
+pub fn mark_retranslate(
+    storage: &Storage,
+    project_id: &str,
+    ids: &[i64],
+) -> Result<(u64, u64), RpgtlError> {
     if ids.is_empty() {
         return Ok((0, 0));
     }
     let gcfg = storage.load_global_config()?;
     let meta = storage.get_project(project_id)?;
     let pcfg = storage.load_project_config(project_id)?;
-    let gl = parse_glossary(&pcfg.glossary);
+    let gl_raw = parse_glossary(&pcfg.glossary);
+    let gl = GlossaryMatcher::new(&gl_raw);
     let cn = parse_notes(&pcfg.char_notes);
     let rows = storage.entries_by_ids(project_id, ids)?;
     let mut keys = HashSet::new();
     let mut updates = Vec::with_capacity(rows.len());
     for e in rows {
-        let terms = terms_for(&gl, &format!("{}\n{}", e.original, e.speaker));
+        let terms = if e.speaker.is_empty() {
+            gl.terms_for(&e.original)
+        } else {
+            gl.terms_for(&format!("{}\n{}", e.original, e.speaker))
+        };
         let notes = notes_for(&cn, &e.speaker);
-        keys.insert(cache_key(&meta.src, &meta.tgt, &gcfg.model, &e.original, &terms, &notes));
-        updates.push((e.id, e.translation, "error".to_string(), ui_msg::MARK.to_string(), false));
+        keys.insert(cache_key(
+            &meta.src,
+            &meta.tgt,
+            &gcfg.model,
+            &e.original,
+            &terms,
+            &notes,
+        ));
+        updates.push((
+            e.id,
+            e.translation,
+            "error".to_string(),
+            ui_msg::MARK.to_string(),
+            false,
+        ));
     }
     let kvec: Vec<String> = keys.into_iter().collect();
-    storage.cache_delete_many(&kvec)?;
-    storage.update_entries_batch(&updates)?;
+    storage.cache_delete_and_update_entries(&kvec, &updates)?;
     Ok((updates.len() as u64, kvec.len() as u64))
 }
-
-

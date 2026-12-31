@@ -121,29 +121,45 @@ class KeyVault(context: Context) {
 
     fun clear() = crypto.clear()
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null)
-        if (existing is SecretKey) return existing
+    private val keyLock = Any()
+    @Volatile
+    private var cachedKey: SecretKey? = null
 
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        gen.init(spec)
-        return gen.generateKey()
+    private fun getOrCreateKey(): SecretKey {
+        cachedKey?.let { return it }
+        synchronized(keyLock) {
+            cachedKey?.let { return it }
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = ks.getKey(KEY_ALIAS, null)
+            if (existing is SecretKey) {
+                cachedKey = existing
+                return existing
+            }
+
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            gen.init(spec)
+            val created = gen.generateKey()
+            cachedKey = created
+            return created
+        }
     }
 
     private fun resetKeystoreEntry() {
-        runCatching {
-            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
+        synchronized(keyLock) {
+            cachedKey = null
+            runCatching {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                if (ks.containsAlias(KEY_ALIAS)) {
+                    ks.deleteEntry(KEY_ALIAS)
+                }
             }
         }
         storage.clear()

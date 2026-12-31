@@ -30,7 +30,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,9 +37,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.rpgtl.app.RpgtlApp
-import id.rpgtl.app.service.JobUiState
 import id.rpgtl.app.ui.common.CompactButtonPadding
 import id.rpgtl.app.ui.common.KeyValueRow
 import id.rpgtl.app.ui.common.NoticeBanner
@@ -53,24 +52,27 @@ import id.rpgtl.app.ui.theme.ControlShape
 import uniffi.rpgtl_core.FfiProjectDetail
 import uniffi.rpgtl_core.FfiProjectSummary
 
+private val SRC_LANG_OPTIONS = listOf(
+    "auto" to "Otomatis",
+    "ja" to "Jepang",
+    "zh" to "China",
+    "en" to "Inggris",
+    "all" to "Semua",
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProyekScreen(
     vm: ProyekViewModel = viewModel(),
 ) {
-    val state by vm.state.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
     val app = LocalContext.current.applicationContext as RpgtlApp
-    val jobState by app.coordinator.state.collectAsState()
-    val activePid by app.activeProjectIdFlow.collectAsState()
+    val runningPid by app.coordinator.runningProjectIdFlow.collectAsStateWithLifecycle()
+    val terminalEvent by app.coordinator.terminalEventFlow.collectAsStateWithLifecycle()
+    val activePid by app.activeProjectIdFlow.collectAsStateWithLifecycle()
 
-    LaunchedEffect(activePid, jobState is JobUiState.Finished, jobState is JobUiState.QuotaPaused) {
+    LaunchedEffect(activePid, terminalEvent) {
         vm.refresh()
-    }
-
-    val runningPid = when (val s = jobState) {
-        is JobUiState.Running -> s.projectId
-        is JobUiState.Pausing -> s.projectId
-        else -> null
     }
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -162,7 +164,7 @@ fun ProyekScreen(
             Text("Impor Game Baru", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             Text("Bahasa sumber", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf("auto" to "Otomatis", "ja" to "Jepang", "zh" to "China", "en" to "Inggris", "all" to "Semua").forEach { (code, label) ->
+                SRC_LANG_OPTIONS.forEach { (code, label) ->
                     FilterChip(
                         selected = state.srcLang == code,
                         onClick = { vm.setSrcLang(code) },

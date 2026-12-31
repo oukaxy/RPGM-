@@ -8,8 +8,10 @@ import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.service.TranslationRequest
 import id.rpgtl.app.service.TranslationService
 import id.rpgtl.app.userMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,17 +48,6 @@ data class ReviewUiState(
     val loading: Boolean = false,
     val message: String? = null,
     val error: String? = null,
-    // Focus editor state
-    val focusDetail: FfiEntryDetail? = null,
-    val focusDraft: String = "",
-    val focusReviewed: Boolean = false,
-    val focusCheckLater: Boolean = false,
-    val focusSkipped: Boolean = false,
-    val focusDirty: Boolean = false,
-    val focusSameCount: FfiSameOriginalCount? = null,
-    val focusBusy: Boolean = false,
-    val focusError: String? = null,
-    val focusMessage: String? = null,
 ) {
     val hasActiveFilter: Boolean
         get() = !filter.status.isNullOrBlank() ||
@@ -65,21 +56,37 @@ data class ReviewUiState(
             filter.issue != FfiReviewIssueFilter.ALL
 }
 
+data class FocusReviewUiState(
+    val detail: FfiEntryDetail? = null,
+    val draft: String = "",
+    val reviewed: Boolean = false,
+    val checkLater: Boolean = false,
+    val skipped: Boolean = false,
+    val dirty: Boolean = false,
+    val sameCount: FfiSameOriginalCount? = null,
+    val busy: Boolean = false,
+    val error: String? = null,
+    val message: String? = null,
+)
+
 class ReviewViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as RpgtlApp
     private val _state = MutableStateFlow(ReviewUiState())
     val state: StateFlow<ReviewUiState> = _state.asStateFlow()
-    private var loadJob: Job? = null
 
-    init {
-        refreshProjectAndQuery(resetPage = true)
-    }
+    private val _focusState = MutableStateFlow(FocusReviewUiState())
+    val focusState: StateFlow<FocusReviewUiState> = _focusState.asStateFlow()
+
+    private var loadJob: Job? = null
+    private var focusLoadJob: Job? = null
+    private var sameCountJob: Job? = null
 
     fun refreshProjectAndQuery(resetPage: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             val pid = app.activeProjectIdFlow.value ?: runCatching { app.engine.currentProjectId() }.getOrNull()
             if (pid == null) {
                 _state.value = ReviewUiState()
+                _focusState.value = FocusReviewUiState()
                 return@launch
             }
             val cats = runCatching { app.engine.categoryStats(pid) }.getOrDefault(emptyList())
@@ -132,16 +139,16 @@ class ReviewViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(loading = true) }
         loadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val res = app.engine.queryEntries(pid, filter, page.toUInt(), app.textMeasurer)
                 val filterActive = !filter.status.isNullOrBlank() ||
                     !filter.category.isNullOrBlank() ||
                     filter.search.isNotBlank() ||
                     filter.issue != FfiReviewIssueFilter.ALL
-                val preview = when {
-                    !filterActive -> null
-                    includePreview || _state.value.filteredPreview == null ->
-                        app.engine.previewFilteredAction(pid, filter, app.textMeasurer)
-                    else -> _state.value.filteredPreview
+                val (res, preview) = if (filterActive && (includePreview || _state.value.filteredPreview == null)) {
+                    val combined = app.engine.queryEntriesWithPreview(pid, filter, page.toUInt(), app.textMeasurer)
+                    combined.page to combined.preview
+                } else {
+                    val pageOnly = app.engine.queryEntries(pid, filter, page.toUInt(), app.textMeasurer)
+                    pageOnly to if (filterActive) _state.value.filteredPreview else null
                 }
                 _state.update {
                     it.copy(
@@ -155,6 +162,8 @@ class ReviewViewModel(application: Application) : AndroidViewModel(application) 
                         error = null,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: RpgtlException.InvalidRegex) {
                 // Keep previous filter state intact and surface inline regex error.
                 _state.update { it.copy(loading = false, regexError = "Regex tidak valid: ${e.v1}") }
@@ -230,117 +239,128 @@ class ReviewViewModel(application: Application) : AndroidViewModel(application) 
 
     fun loadFocusEntry(entryId: Long) {
         val pid = _state.value.projectId ?: app.activeProjectIdFlow.value ?: return
-        _state.update {
+        focusLoadJob?.cancel()
+        sameCountJob?.cancel()
+        _focusState.update {
             it.copy(
-                focusBusy = true,
-                focusDetail = if (it.focusDetail?.id == entryId) it.focusDetail else null,
-                focusError = null,
-                focusMessage = null,
+                busy = true,
+                detail = if (it.detail?.id == entryId) it.detail else null,
+                error = null,
+                message = null,
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+        focusLoadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
                 val detail = app.engine.getEntryDetail(pid, entryId)
                 val same = app.engine.countSameOriginal(pid, entryId, detail.translation)
-                detail to same
-            }.onSuccess { (detail, same) ->
-                _state.update {
+                _focusState.update {
                     it.copy(
-                        focusBusy = false,
-                        focusDetail = detail,
-                        focusDraft = detail.translation,
-                        focusReviewed = detail.reviewed,
-                        focusCheckLater = detail.checkLater,
-                        focusSkipped = detail.status == "skipped",
-                        focusDirty = false,
-                        focusSameCount = same,
+                        busy = false,
+                        detail = detail,
+                        draft = detail.translation,
+                        reviewed = detail.reviewed,
+                        checkLater = detail.checkLater,
+                        skipped = detail.status == "skipped",
+                        dirty = false,
+                        sameCount = same,
                     )
                 }
-            }.onFailure { t ->
-                _state.update { it.copy(focusBusy = false, focusError = t.userMessage()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _focusState.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
     }
 
     fun updateFocusDraft(text: String) {
         val pid = _state.value.projectId ?: return
-        val id = _state.value.focusDetail?.id ?: return
-        _state.update { it.copy(focusDraft = text, focusDirty = true) }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                app.engine.countSameOriginal(pid, id, text)
-            }.onSuccess { same ->
-                _state.update { st ->
-                    if (st.focusDetail?.id == id) st.copy(focusSameCount = same) else st
+        val id = _focusState.value.detail?.id ?: return
+        _focusState.update { it.copy(draft = text, dirty = true) }
+        sameCountJob?.cancel()
+        sameCountJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(200L)
+            try {
+                val same = app.engine.countSameOriginal(pid, id, text)
+                _focusState.update { st ->
+                    if (st.detail?.id == id) st.copy(sameCount = same) else st
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep previous count if transient lookup fails while typing.
             }
         }
     }
 
     fun setFocusReviewed(value: Boolean) {
-        _state.update { it.copy(focusReviewed = value) }
+        _focusState.update { it.copy(reviewed = value) }
         persistFlagsOnly(reviewed = value, checkLater = null, skipped = null)
     }
 
     fun setFocusCheckLater(value: Boolean) {
-        _state.update { it.copy(focusCheckLater = value) }
+        _focusState.update { it.copy(checkLater = value) }
         persistFlagsOnly(reviewed = null, checkLater = value, skipped = null)
     }
 
     fun setFocusSkipped(value: Boolean) {
-        _state.update { it.copy(focusSkipped = value) }
+        _focusState.update { it.copy(skipped = value) }
         persistFlagsOnly(reviewed = null, checkLater = null, skipped = value)
     }
 
     private fun persistFlagsOnly(reviewed: Boolean?, checkLater: Boolean?, skipped: Boolean?) {
         val pid = _state.value.projectId ?: return
-        val id = _state.value.focusDetail?.id ?: return
+        val id = _focusState.value.detail?.id ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.engine.setEntryFlags(pid, id, reviewed, checkLater, skipped)
             }.onFailure { t ->
-                _state.update { it.copy(focusError = t.userMessage()) }
+                _focusState.update { it.copy(error = t.userMessage()) }
             }
         }
     }
 
     fun saveFocusEdit(onDone: (() -> Unit)? = null) {
         val pid = _state.value.projectId ?: return
-        val detail = _state.value.focusDetail ?: run {
+        val fs = _focusState.value
+        val detail = fs.detail ?: run {
             onDone?.invoke()
             return
         }
-        val draft = _state.value.focusDraft
-        val reviewed = _state.value.focusReviewed
-        _state.update { it.copy(focusBusy = true, focusError = null) }
+        val draft = fs.draft
+        val reviewed = fs.reviewed
+        _focusState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
                 val updated = withContext(Dispatchers.IO) {
                     app.engine.saveEntryEdit(pid, detail.id, draft, reviewed)
                     app.engine.getEntryDetail(pid, detail.id)
                 }
-                _state.update {
+                _focusState.update {
                     it.copy(
-                        focusBusy = false,
-                        focusDetail = updated,
-                        focusDirty = false,
-                        focusMessage = "Tersimpan.",
+                        busy = false,
+                        detail = updated,
+                        dirty = false,
+                        message = "Tersimpan.",
                     )
                 }
                 loadPage(pid, _state.value.filter, _state.value.page, includePreview = false)
                 onDone?.invoke()
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                _state.update { it.copy(focusBusy = false, focusError = t.userMessage()) }
+                _focusState.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
     }
 
     fun applyToSameOriginal() {
         val pid = _state.value.projectId ?: return
-        val detail = _state.value.focusDetail ?: return
-        val draft = _state.value.focusDraft
-        val reviewed = _state.value.focusReviewed
-        _state.update { it.copy(focusBusy = true, focusError = null) }
+        val fs = _focusState.value
+        val detail = fs.detail ?: return
+        val draft = fs.draft
+        val reviewed = fs.reviewed
+        _focusState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.engine.saveEntryEdit(pid, detail.id, draft, reviewed)
@@ -349,68 +369,69 @@ class ReviewViewModel(application: Application) : AndroidViewModel(application) 
                 val updated = app.engine.getEntryDetail(pid, detail.id)
                 Triple(n, same, updated)
             }.onSuccess { (n, same, updated) ->
-                _state.update {
+                _focusState.update {
                     it.copy(
-                        focusBusy = false,
-                        focusDetail = updated,
-                        focusReviewed = updated.reviewed,
-                        focusCheckLater = updated.checkLater,
-                        focusSkipped = updated.status == "skipped",
-                        focusDirty = false,
-                        focusSameCount = same,
-                        focusMessage = "Diterapkan ke $n teks lain yang sama persis.",
+                        busy = false,
+                        detail = updated,
+                        reviewed = updated.reviewed,
+                        checkLater = updated.checkLater,
+                        skipped = updated.status == "skipped",
+                        dirty = false,
+                        sameCount = same,
+                        message = "Diterapkan ke $n teks lain yang sama persis.",
                     )
                 }
                 loadPage(pid, _state.value.filter, _state.value.page, includePreview = true)
             }.onFailure { t ->
-                _state.update { it.copy(focusBusy = false, focusError = t.userMessage()) }
+                _focusState.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
     }
 
     fun retranslateFocusEntry() {
         val pid = _state.value.projectId ?: return
-        val detail = _state.value.focusDetail ?: return
+        val detail = _focusState.value.detail ?: return
         val key = app.apiKeyFlow.value.trim()
         if (key.isEmpty()) {
-            _state.update { it.copy(focusError = "API key belum diisi di Pengaturan.") }
+            _focusState.update { it.copy(error = "API key belum diisi di Pengaturan.") }
             return
         }
-        _state.update { it.copy(focusBusy = true, focusError = null, focusMessage = null) }
+        _focusState.update { it.copy(busy = true, error = null, message = null) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.engine.retranslateEntry(pid, detail.id, key, app.textMeasurer)
                 app.engine.getEntryDetail(pid, detail.id)
             }.onSuccess { updated ->
                 val same = app.engine.countSameOriginal(pid, updated.id, updated.translation)
-                _state.update {
+                _focusState.update {
                     it.copy(
-                        focusBusy = false,
-                        focusDetail = updated,
-                        focusDraft = updated.translation,
-                        focusReviewed = updated.reviewed,
-                        focusCheckLater = updated.checkLater,
-                        focusSkipped = updated.status == "skipped",
-                        focusDirty = false,
-                        focusSameCount = same,
-                        focusMessage = "Berhasil diterjemah ulang.",
+                        busy = false,
+                        detail = updated,
+                        draft = updated.translation,
+                        reviewed = updated.reviewed,
+                        checkLater = updated.checkLater,
+                        skipped = updated.status == "skipped",
+                        dirty = false,
+                        sameCount = same,
+                        message = "Berhasil diterjemah ulang.",
                     )
                 }
                 loadPage(pid, _state.value.filter, _state.value.page, includePreview = false)
             }.onFailure { t ->
-                _state.update { it.copy(focusBusy = false, focusError = t.userMessage()) }
+                _focusState.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
     }
 
     fun navigateNeighbor(dir: FfiNeighborDirection, onNavigate: (Long) -> Unit) {
         val pid = _state.value.projectId ?: return
-        val detail = _state.value.focusDetail ?: return
+        val fs = _focusState.value
+        val detail = fs.detail ?: return
         val filter = _state.value.filter
-        val draft = _state.value.focusDraft
-        val reviewed = _state.value.focusReviewed
-        val dirty = _state.value.focusDirty
-        _state.update { it.copy(focusBusy = true, focusError = null) }
+        val draft = fs.draft
+        val reviewed = fs.reviewed
+        val dirty = fs.dirty
+        _focusState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
                 // Find neighbor BEFORE saving dirty edit so status/issue filter still contains current entry.
@@ -421,21 +442,23 @@ class ReviewViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     found
                 }
-                _state.update { it.copy(focusBusy = false, focusDirty = false) }
+                _focusState.update { it.copy(busy = false, dirty = false) }
                 if (nextId != null) {
                     onNavigate(nextId)
                 } else {
-                    _state.update { it.copy(focusMessage = "Tidak ada entri berikutnya untuk filter ini.") }
+                    _focusState.update { it.copy(message = "Tidak ada entri berikutnya untuk filter ini.") }
                 }
                 if (dirty) loadPage(pid, filter, _state.value.page, includePreview = false)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                _state.update { it.copy(focusBusy = false, focusError = t.userMessage()) }
+                _focusState.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
     }
 
     fun flushDirtyAndBack(onBack: () -> Unit) {
-        if (!_state.value.focusDirty) {
+        if (!_focusState.value.dirty) {
             onBack()
             return
         }

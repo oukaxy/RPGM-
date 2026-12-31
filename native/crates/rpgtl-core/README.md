@@ -18,11 +18,11 @@ Inti mesin Rust untuk **RPG Maker Translator Native Android** (MV, MZ, dan VX Ac
 | `extract.rs` | Ekstraksi teks MV/MZ JSON, file bahasa `languages/*.json` (`lang:*`), dan VX Ace `.rvdata2`, pemindaian gap dan `Scripts.rvdata2` |
 | `diff_guard.rs` | Verifikasi struktural patch sebelum ekspor agar tidak merusak struktur data game |
 | `patch.rs` | Penerapan terjemahan, word-wrap / `<WordWrap>`, preservasi format `fmt_lang` & BOM, verifikasi round-trip `.rvdata2`, ekspor `.zip` & rebuild `Game.rgss3a` |
-| `storage.rs` | SQLite WAL (`rusqlite` bundled), `ImportSession` inkremental (termasuk `begin_import_lang`), kueri Review streaming (halaman 50 item), `bulk_replace_respecting_escapes`, `scan_done_entries`, `reset_categories`, cache terjemahan |
-| `backup.rs` | Ekspor, pratinjau, dan pemulihan `rpgtl-backup` v1 (termasuk proyek `langFile: true` beserta metadata `bom`, memvalidasi `SAFE_ID` dan `BAD_PATH`) |
-| `llm.rs` | Klien HTTP `reqwest` + `rustls-tls` (tanpa OpenSSL), validasi `url_ok`, strip `<think>`, `parse_json_loose`, `Retry-After`, fallback `reasoning_effort`, toggle `fast` OpenRouter |
-| `translate.rs` | Mesin terjemahan batch resumable, `auto_tune`, `estimate_cost`, `cache_key` SHA-256, bisect `length`, gerbang 429 adaptif, `gloss_fix`, `lang_fix`, `retranslate_entry`, `mark_retranslate` |
-| `lib.rs` | Facade UniFFI: `RpgtlEngine` (termasuk `begin_import_lang`), `ImportSessionHandle`, `TranslationHandle`, `ProgressListener`, `ImportProgressListener`, `TextMeasurer`, streaming Unix FD (`from_raw_fd`) |
+| `storage.rs` | SQLite WAL (`rusqlite` bundled), `ImportSession` inkremental (batch transaksi per 20 file / 2.000 entri), kueri Review streaming & `query_entries_with_preview`, `bulk_replace_respecting_escapes`, `scan_done_entries`, `reset_categories`, cache terjemahan |
+| `backup.rs` | Ekspor & pemulihan streaming `rpgtl-backup` v1 dengan batas ukuran ZIP (`8 MB` manifest, `64 MB` orig, `256 MB` entries) |
+| `llm.rs` | Klien HTTP `reqwest` lazy-init + `rustls-tls` (tanpa OpenSSL), `connect_timeout`/keepalive, validasi `url_ok`, strip `<think>`, `parse_json_loose`, `Retry-After`, fallback `reasoning_effort`, opt-out `response_format: json_object`, toggle `fast` OpenRouter |
+| `translate.rs` | Mesin terjemahan batch resumable, `auto_tune`, `estimate_cost`, `cache_key` SHA-256, bisect `length`/JSON berbatas & semaphore-gated, gerbang 429 adaptif + jitter, `gloss_fix`/`lang_fix` konkuren, `retranslate_entry`, `mark_retranslate` |
+| `lib.rs` | Facade UniFFI: `RpgtlEngine` (termasuk `begin_import_lang` dan `query_entries_with_preview`), `ImportSessionHandle`, `TranslationHandle`, `ProgressListener`, `ImportProgressListener`, `TextMeasurer`, streaming Unix FD (`from_raw_fd`) |
 
 ## Pengembangan & Pengujian
 
@@ -31,10 +31,10 @@ Inti mesin Rust untuk **RPG Maker Translator Native Android** (MV, MZ, dan VX Ac
 cargo test --manifest-path native/Cargo.toml
 
 # Generate binding Kotlin UniFFI (untuk Android/CI):
-cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
+cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen
 # Wajib dijalankan dari direktori native/ (uniffi-bindgen memanggil cargo metadata):
 (cd native && ./target/debug/uniffi-bindgen generate \
-  --library ./target/debug/librpgtl_core.so \
+  --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so \
   --language kotlin \
   --out-dir ./android/app/build/generated/uniffi/kotlin)
 ```

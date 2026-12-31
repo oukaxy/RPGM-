@@ -1,18 +1,23 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use chrono::Utc;
-use regex::Regex;
-use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, Transaction};
+use serde::de::{DeserializeSeed, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{ui_msg, ProjectConfig, BACKUP_VERSION};
 use crate::error::RpgtlError;
 use crate::storage::{now_ms, sha256_hex, ProjectMeta, Storage};
-use crate::zip_io::{write_zip_to_file, ZipStreamReader};
+use crate::zip_io::{create_zip_writer, zip_file_options, ZipStreamReader};
+
+const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ORIG_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENTRIES_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RestorePreview {
@@ -32,7 +37,7 @@ pub struct RestoreResult {
     pub done: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct OrigRef {
     file: String,
     path: String,
@@ -53,23 +58,37 @@ struct BackupManifest {
 }
 
 fn safe_id_ok(id: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,40}$").unwrap())
-        .is_match(id)
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn bad_path(p: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(^|[\\/])\.\.([\\/]|$)|^[\\/]|^[A-Za-z]:|\x00").unwrap())
-        .is_match(p)
+    if p.is_empty() || p.as_bytes().contains(&0) {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    p.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-fn read_and_validate_manifest(zip_path: &Path) -> Result<(ZipStreamReader<File>, BackupManifest), RpgtlError> {
+fn read_and_validate_manifest(
+    zip_path: &Path,
+) -> Result<(ZipStreamReader<File>, BackupManifest), RpgtlError> {
     let f = File::open(zip_path).map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
-    let mut zr = ZipStreamReader::open(f).map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
+    let mut zr =
+        ZipStreamReader::open(f).map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
     let mf_bytes = zr
-        .read_entry_bytes("manifest.json")
-        .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
+        .read_entry_bytes_limited("manifest.json", MAX_MANIFEST_BYTES)
+        .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?
+        .ok_or_else(|| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
     let m: BackupManifest = serde_json::from_slice(&mf_bytes)
         .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
 
@@ -89,77 +108,159 @@ fn read_and_validate_manifest(zip_path: &Path) -> Result<(ZipStreamReader<File>,
     Ok((zr, m))
 }
 
-pub fn build_backup_v1(storage: &Storage, project_id: &str, out_zip: &Path) -> Result<(), RpgtlError> {
-    let meta = storage.get_project(project_id)?;
-    let pcfg = storage.load_project_config(project_id)?;
-    let entries = storage.entries_for_project(project_id)?;
-    let orig = storage.orig_files_for_project(project_id)?;
-
-    let done = entries
-        .iter()
-        .filter(|e| e.status == "done" || e.status == "edited")
-        .count();
-
-    let mut orig_refs = Vec::with_capacity(orig.len());
-    let mut zip_files = Vec::with_capacity(orig.len() + 2);
-    let entries_json: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            let payload = e.payload();
-            json!({
-                "projectId": e.project_id,
-                "file": e.file,
-                "path": e.path(),
-                "kind": e.kind(),
-                "category": e.category,
-                "original": e.original,
-                "translation": e.translation,
-                "status": e.status,
-                "order": payload.get("order").cloned().unwrap_or(json!(0)),
-                "lineCount": payload.get("lineCount").cloned().unwrap_or(json!(1)),
-                "meta": e.meta(),
-                "source": e.source(),
-                "error": e.error,
-                "reviewed": e.reviewed,
-                "checkLater": e.check_later,
-                "hash": e.hash,
-            })
-        })
-        .collect();
-
-    for (i, (path, text)) in orig.into_iter().enumerate() {
-        let fname = format!("orig/{i}.txt");
-        orig_refs.push(json!({ "file": fname, "path": path }));
-        zip_files.push((fname, text.into_bytes()));
-    }
-
-    let settings = json!({
-        "glossary": pcfg.glossary,
-        "style": pcfg.style,
-        "charNotes": pcfg.char_notes,
-        "pluginAllow": pcfg.plugin_allow,
-    });
-
-    let manifest = json!({
-        "app": "rpgtl-backup",
-        "version": BACKUP_VERSION,
-        "date": Utc::now().to_rfc3339(),
-        "project": meta,
-        "entries": entries_json.len(),
-        "done": done,
-        "settings": settings,
-        "orig": orig_refs,
-    });
-
-    let mut all_files = vec![
-        ("manifest.json".to_string(), serde_json::to_vec(&manifest)?),
-        ("entries.json".to_string(), serde_json::to_vec(&entries_json)?),
-    ];
-    all_files.extend(zip_files);
-    write_zip_to_file(out_zip, &all_files, true)
+#[derive(Serialize)]
+struct ExportEntryRow<'a> {
+    #[serde(rename = "projectId")]
+    project_id: &'a str,
+    file: &'a str,
+    path: &'a str,
+    kind: &'a str,
+    category: &'a str,
+    original: &'a str,
+    translation: &'a str,
+    status: &'a str,
+    order: i64,
+    #[serde(rename = "lineCount")]
+    line_count: i64,
+    meta: &'a Value,
+    source: &'a str,
+    error: &'a str,
+    reviewed: bool,
+    #[serde(rename = "checkLater")]
+    check_later: bool,
+    hash: &'a str,
 }
 
-pub fn preview_restore_v1(storage: &Storage, zip_path: &Path) -> Result<RestorePreview, RpgtlError> {
+#[derive(Serialize)]
+struct BackupSettings<'a> {
+    glossary: &'a str,
+    style: &'a str,
+    #[serde(rename = "charNotes")]
+    char_notes: &'a str,
+    #[serde(rename = "pluginAllow")]
+    plugin_allow: &'a str,
+}
+
+#[derive(Serialize)]
+struct BackupManifestOut<'a> {
+    app: &'static str,
+    version: u32,
+    date: String,
+    project: &'a ProjectMeta,
+    entries: usize,
+    done: usize,
+    settings: BackupSettings<'a>,
+    orig: &'a [OrigRef],
+}
+
+/// Stream backup directly into a compressed ZIP without materializing entries JSON or orig buffers.
+pub fn build_backup_v1(
+    storage: &Storage,
+    project_id: &str,
+    out_zip: &Path,
+) -> Result<(), RpgtlError> {
+    let meta = storage.get_project(project_id)?;
+    let pcfg = storage.load_project_config(project_id)?;
+    let (total_entries, done_entries) = storage.count_project_entries(project_id)?;
+
+    let mut writer = create_zip_writer(out_zip)?;
+    let opts = zip_file_options(true);
+
+    // Stream orig/{i}.txt one file at a time.
+    let mut orig_refs = Vec::new();
+    let orig_paths = storage.orig_file_paths_for_project(project_id)?;
+    for (i, path) in orig_paths.into_iter().enumerate() {
+        let text = storage.orig_file_text(project_id, &path)?;
+        let fname = format!("orig/{i}.txt");
+        writer
+            .start_file(&fname, opts)
+            .map_err(|e| RpgtlError::Zip(e.to_string()))?;
+        std::io::Write::write_all(&mut writer, text.as_bytes())?;
+        orig_refs.push(OrigRef { file: fname, path });
+    }
+
+    let manifest = BackupManifestOut {
+        app: "rpgtl-backup",
+        version: BACKUP_VERSION,
+        date: Utc::now().to_rfc3339(),
+        project: &meta,
+        entries: total_entries as usize,
+        done: done_entries as usize,
+        settings: BackupSettings {
+            glossary: &pcfg.glossary,
+            style: &pcfg.style,
+            char_notes: &pcfg.char_notes,
+            plugin_allow: &pcfg.plugin_allow,
+        },
+        orig: &orig_refs,
+    };
+    writer
+        .start_file("manifest.json", opts)
+        .map_err(|e| RpgtlError::Zip(e.to_string()))?;
+    serde_json::to_writer(&mut writer, &manifest)?;
+
+    // Stream entries.json directly row-by-row from SQLite using a single payload parse per row.
+    writer
+        .start_file("entries.json", opts)
+        .map_err(|e| RpgtlError::Zip(e.to_string()))?;
+    std::io::Write::write_all(&mut writer, b"[")?;
+    let empty_meta = Value::Object(serde_json::Map::new());
+    let mut first = true;
+    {
+        let conn = storage.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project_id, file, category, status, hash, original, translation, error, reviewed, check_later, payload_json
+             FROM entries WHERE project_id=?1 ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query(params![project_id])?;
+        while let Some(row) = rows.next()? {
+            let pid: String = row.get(0)?;
+            let file: String = row.get(1)?;
+            let category: String = row.get(2)?;
+            let status: String = row.get(3)?;
+            let hash: String = row.get(4)?;
+            let original: String = row.get(5)?;
+            let translation: String = row.get(6)?;
+            let error: String = row.get(7)?;
+            let reviewed: i64 = row.get(8)?;
+            let check_later: i64 = row.get(9)?;
+            let payload_json: String = row.get(10)?;
+            let payload: Value =
+                serde_json::from_str(&payload_json).unwrap_or_else(|_| Value::Object(Default::default()));
+            let out_row = ExportEntryRow {
+                project_id: &pid,
+                file: &file,
+                path: payload.get("path").and_then(Value::as_str).unwrap_or("[]"),
+                kind: payload.get("kind").and_then(Value::as_str).unwrap_or("field"),
+                category: &category,
+                original: &original,
+                translation: &translation,
+                status: &status,
+                order: payload.get("order").and_then(Value::as_i64).unwrap_or(0),
+                line_count: payload.get("lineCount").and_then(Value::as_i64).unwrap_or(1),
+                meta: payload.get("meta").unwrap_or(&empty_meta),
+                source: payload.get("source").and_then(Value::as_str).unwrap_or("ja"),
+                error: &error,
+                reviewed: reviewed != 0,
+                check_later: check_later != 0,
+                hash: &hash,
+            };
+            if !first {
+                std::io::Write::write_all(&mut writer, b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut writer, &out_row)?;
+        }
+    }
+    std::io::Write::write_all(&mut writer, b"]")?;
+    writer.finish().map_err(|e| RpgtlError::Zip(e.to_string()))?;
+    Ok(())
+}
+
+pub fn preview_restore_v1(
+    storage: &Storage,
+    zip_path: &Path,
+) -> Result<RestorePreview, RpgtlError> {
     let (_zr, m) = read_and_validate_manifest(zip_path)?;
     let id = m.project["id"].as_str().unwrap().to_string();
     let engine = m
@@ -188,12 +289,161 @@ pub fn preview_restore_v1(storage: &Storage, zip_path: &Path) -> Result<RestoreP
     })
 }
 
+#[derive(Deserialize)]
+struct RestoreEntryRow {
+    #[serde(default)]
+    file: String,
+    #[serde(default = "default_path")]
+    path: String,
+    #[serde(default = "default_kind")]
+    kind: String,
+    #[serde(default = "default_category")]
+    category: String,
+    original: String,
+    #[serde(default)]
+    translation: String,
+    status: String,
+    #[serde(default)]
+    order: i64,
+    #[serde(default = "default_line_count", rename = "lineCount")]
+    line_count: i64,
+    #[serde(default)]
+    meta: Value,
+    #[serde(default = "default_source")]
+    source: String,
+    #[serde(default)]
+    speaker: Option<String>,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    reviewed: bool,
+    #[serde(default, rename = "checkLater")]
+    check_later: bool,
+    #[serde(default)]
+    hash: Option<String>,
+}
+
+fn default_path() -> String {
+    "[]".to_string()
+}
+fn default_kind() -> String {
+    "field".to_string()
+}
+fn default_category() -> String {
+    "dialog".to_string()
+}
+fn default_line_count() -> i64 {
+    1
+}
+fn default_source() -> String {
+    "ja".to_string()
+}
+
+#[derive(Serialize)]
+struct RestorePayloadOut<'a> {
+    path: &'a str,
+    kind: &'a str,
+    order: i64,
+    #[serde(rename = "lineCount")]
+    line_count: i64,
+    meta: &'a Value,
+    source: &'a str,
+}
+
+struct EntryStreamSeed<'a> {
+    tx: &'a Transaction<'a>,
+    project_id: &'a str,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for EntryStreamSeed<'a> {
+    type Value = (usize, u64);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EntrySeqVisitor<'a> {
+            tx: &'a Transaction<'a>,
+            project_id: &'a str,
+        }
+
+        impl<'de, 'a> Visitor<'de> for EntrySeqVisitor<'a> {
+            type Value = (usize, u64);
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON array of backup entries")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut estmt = self
+                    .tx
+                    .prepare(
+                        "INSERT INTO entries(project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    )
+                    .map_err(serde::de::Error::custom)?;
+                let empty_meta = Value::Object(serde_json::Map::new());
+                let mut count = 0usize;
+                let mut done_cnt = 0u64;
+                while let Some(r) = seq.next_element::<RestoreEntryRow>()? {
+                    count += 1;
+                    if r.status == "done" || r.status == "edited" {
+                        done_cnt += 1;
+                    }
+                    let meta_ref = if r.meta.is_null() { &empty_meta } else { &r.meta };
+                    let speaker = meta_ref
+                        .get("speaker")
+                        .and_then(Value::as_str)
+                        .or(r.speaker.as_deref())
+                        .unwrap_or("");
+                    let hash = r.hash.unwrap_or_else(|| sha256_hex(&r.original));
+                    let payload_out = RestorePayloadOut {
+                        path: &r.path,
+                        kind: &r.kind,
+                        order: r.order,
+                        line_count: r.line_count,
+                        meta: meta_ref,
+                        source: &r.source,
+                    };
+                    let payload_json =
+                        serde_json::to_string(&payload_out).map_err(serde::de::Error::custom)?;
+                    estmt
+                        .execute(params![
+                            self.project_id,
+                            r.file,
+                            r.category,
+                            r.status,
+                            hash,
+                            r.original,
+                            r.translation,
+                            speaker,
+                            r.error,
+                            if r.reviewed { 1i64 } else { 0i64 },
+                            if r.check_later { 1i64 } else { 0i64 },
+                            payload_json,
+                        ])
+                        .map_err(serde::de::Error::custom)?;
+                }
+                Ok((count, done_cnt))
+            }
+        }
+
+        deserializer.deserialize_seq(EntrySeqVisitor {
+            tx: self.tx,
+            project_id: self.project_id,
+        })
+    }
+}
+
 pub fn restore_backup_v1(
     storage: &Storage,
     zip_path: &Path,
     overwrite: bool,
 ) -> Result<RestoreResult, RpgtlError> {
-    let (mut zr, m) = read_and_validate_manifest(zip_path)?;
+    let (mut zr, mut m) = read_and_validate_manifest(zip_path)?;
     let id = m.project["id"].as_str().unwrap().to_string();
     let exists = storage.get_project(&id).is_ok();
     if exists && !overwrite {
@@ -202,33 +452,13 @@ pub fn restore_backup_v1(
         ));
     }
 
-    let ent_bytes = zr
-        .read_entry_bytes("entries.json")
-        .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
-    let rows: Vec<Value> = serde_json::from_slice(&ent_bytes)
-        .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
-    if rows.len() != m.entries
-        || !rows
-            .iter()
-            .all(|r| r.get("original").is_some_and(Value::is_string) && r.get("status").is_some_and(Value::is_string))
-    {
-        return Err(RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()));
-    }
-
-    let mut orig = Vec::with_capacity(m.orig.len());
     for o in &m.orig {
         if bad_path(&o.path) || bad_path(&o.file) {
             return Err(RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()));
         }
-        let bytes = zr
-            .read_entry_bytes(&o.file)
-            .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
-        orig.push((o.path.clone(), text));
     }
 
-    // Build per-project config strictly isolated to this project (never overwriting global or other projects).
+    // Build per-project config strictly isolated to this project.
     let mut pcfg = storage
         .load_global_config()
         .map(|g| g.defaults)
@@ -246,15 +476,13 @@ pub fn restore_backup_v1(
         pcfg.plugin_allow = v.to_string();
     }
 
-    let mut proj_val = m.project.clone();
     let updated_at = now_ms();
-    if let Some(obj) = proj_val.as_object_mut() {
+    if let Some(obj) = m.project.as_object_mut() {
         obj.insert("updatedAt".to_string(), json!(updated_at));
     }
-    let meta: ProjectMeta = serde_json::from_value(proj_val)
+    let meta: ProjectMeta = serde_json::from_value(m.project)
         .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
 
-    let mut done_cnt = 0u64;
     let mut conn = storage.conn.lock().unwrap();
     let tx = conn.transaction()?;
     if exists {
@@ -269,74 +497,42 @@ pub fn restore_backup_v1(
             updated_at
         ],
     )?;
+
+    // Stream orig files one at a time directly into SQLite (transaction rolls back on error).
     {
         let mut ostmt = tx.prepare(
             "INSERT INTO orig_files(project_id, path, text) VALUES(?1, ?2, ?3)",
         )?;
-        for (path, text) in &orig {
-            ostmt.execute(params![id, path, text])?;
+        for o in &m.orig {
+            let bytes = zr
+                .read_entry_bytes_limited(&o.file, MAX_ORIG_BYTES)
+                .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?
+                .ok_or_else(|| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
+            ostmt.execute(params![id, o.path, text])?;
         }
     }
-    {
-        let mut estmt = tx.prepare(
-            "INSERT INTO entries(project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?;
-        for r in &rows {
-            let original = r.get("original").and_then(Value::as_str).unwrap_or("");
-            let translation = r.get("translation").and_then(Value::as_str).unwrap_or("");
-            let status = r.get("status").and_then(Value::as_str).unwrap_or("pending");
-            if status == "done" || status == "edited" {
-                done_cnt += 1;
-            }
-            let file = r.get("file").and_then(Value::as_str).unwrap_or("");
-            let category = r.get("category").and_then(Value::as_str).unwrap_or("dialog");
-            let hash = r
-                .get("hash")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| sha256_hex(original));
-            let meta_v = r.get("meta").cloned().unwrap_or_else(|| json!({}));
-            let speaker = meta_v
-                .get("speaker")
-                .and_then(Value::as_str)
-                .or_else(|| r.get("speaker").and_then(Value::as_str))
-                .unwrap_or("");
-            let error = r.get("error").and_then(Value::as_str).unwrap_or("");
-            let reviewed = if r.get("reviewed").and_then(Value::as_bool).unwrap_or(false) {
-                1
-            } else {
-                0
-            };
-            let check_later = if r.get("checkLater").and_then(Value::as_bool).unwrap_or(false) {
-                1
-            } else {
-                0
-            };
-            let payload = json!({
-                "path": r.get("path").and_then(Value::as_str).unwrap_or("[]"),
-                "kind": r.get("kind").and_then(Value::as_str).unwrap_or("field"),
-                "order": r.get("order").cloned().unwrap_or(json!(0)),
-                "lineCount": r.get("lineCount").cloned().unwrap_or(json!(1)),
-                "meta": meta_v,
-                "source": r.get("source").and_then(Value::as_str).unwrap_or("ja"),
-            });
-            estmt.execute(params![
-                id,
-                file,
-                category,
-                status,
-                hash,
-                original,
-                translation,
-                speaker,
-                error,
-                reviewed,
-                check_later,
-                serde_json::to_string(&payload)?,
-            ])?;
+
+    // Stream entries.json directly through serde Visitor into SQLite.
+    let (count, done_cnt) = {
+        let ent_reader = zr
+            .open_entry_limited("entries.json", MAX_ENTRIES_BYTES)
+            .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?
+            .ok_or_else(|| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?;
+        let br = BufReader::with_capacity(64 * 1024, ent_reader);
+        let mut de = serde_json::Deserializer::from_reader(br);
+        EntryStreamSeed {
+            tx: &tx,
+            project_id: &id,
         }
+        .deserialize(&mut de)
+        .map_err(|_| RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()))?
+    };
+    if count != m.entries {
+        return Err(RpgtlError::Backup(ui_msg::BACKUP_BAD.to_string()));
     }
+
     tx.execute(
         "INSERT INTO settings(key, value) VALUES('current_project', ?1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -349,6 +545,3 @@ pub fn restore_backup_v1(
         done: done_cnt,
     })
 }
-
-#[allow(dead_code)]
-fn _unused_serialize_check<T: Serialize>() {}

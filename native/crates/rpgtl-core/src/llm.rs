@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -70,8 +71,21 @@ pub fn url_ok(u: &str) -> bool {
 fn is_openrouter(u: &str) -> bool {
     Url::parse(u)
         .ok()
-        .and_then(|x| x.host_str().map(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai")))
+        .and_then(|x| {
+            x.host_str()
+                .map(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai"))
+        })
         .unwrap_or(false)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 pub fn parse_retry_after(v: &str) -> Option<u64> {
@@ -92,9 +106,15 @@ pub fn parse_retry_after(v: &str) -> Option<u64> {
 }
 
 pub fn parse_json_loose(s: &str) -> Option<Value> {
+    let t = s.trim();
+    // Fast path when model returned bare JSON without markdown code fences.
+    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            return Some(v);
+        }
+    }
     static FENCE_START: OnceLock<Regex> = OnceLock::new();
     static FENCE_END: OnceLock<Regex> = OnceLock::new();
-    let t = s.trim();
     let t = FENCE_START
         .get_or_init(|| Regex::new(r"(?i)^```(?:json)?\s*").unwrap())
         .replace(t, "");
@@ -129,10 +149,11 @@ pub fn to_id_text_list(p: Option<&Value>) -> Vec<(i64, String)> {
         None
     };
     if let Some(arr) = arr_items {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(arr.len());
         for it in arr {
             if let (Some(id), Some(text)) = (
-                it.get("id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())),
+                it.get("id")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())),
                 it.get("text").and_then(Value::as_str),
             ) {
                 out.push((id, text.to_string()));
@@ -141,7 +162,7 @@ pub fn to_id_text_list(p: Option<&Value>) -> Vec<(i64, String)> {
         return out;
     }
     if let Some(o) = val.as_object() {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(o.len());
         for (k, v) in o {
             if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
                 if let (Ok(id), Some(text)) = (k.parse::<i64>(), v.as_str()) {
@@ -154,13 +175,7 @@ pub fn to_id_text_list(p: Option<&Value>) -> Vec<(i64, String)> {
     Vec::new()
 }
 
-pub fn build_messages(
-    src: &str,
-    tgt: &str,
-    units: &[PromptUnit],
-    context: &[String],
-    style: &str,
-) -> Vec<ChatMessage> {
+pub fn build_system_prompt(src: &str, tgt: &str, style: &str) -> String {
     let style_line = if style.trim().is_empty() {
         String::new()
     } else {
@@ -169,67 +184,104 @@ pub fn build_messages(
     };
     let s_lbl = lang_prompt_label(src);
     let t_lbl = lang_prompt_label(tgt);
-    let system = format!(
+    format!(
         "Translate RPG text from {s_lbl} to {t_lbl}.
 Rules:
 - Keep every ⟦n⟧ token verbatim (same count, attached to same word, no added spaces). Never emit raw codes (\\C[2], \\V[1], <tags>, %1) unless given as ⟦n⟧.
 - Copy code, identifiers (CamelCase/snake_case/ALL_CAPS), keywords (if/else/true/false/nil), vars (s[12], v[3], $gameVariables), filenames, numbers, and key=value verbatim. For \"label:⟦0⟧\", translate only the label.
 - Keep line breaks and line count when possible.
 - Output ONLY natural {t_lbl}: no CJK/source or other foreign words (romanize names if needed). Translate slang, crude, and adult terms naturally without censoring, skipping, or summarizing. Fix stray MT words or typos.
-- For \"glossary\", use each \"to\" value verbatim. For \"similar\" ({{from,to}}), reuse wording/vocab but keep ONLY the current item's numbers. Follow \"note\" and \"character_notes\" (overrides style guide).{style_line}
+- For \"glossary\" (map of source->target), use each target value verbatim. For \"similar\" ({{from,to}}), reuse wording/vocab but keep ONLY the current item's numbers. Follow \"note\" and \"character_notes\" (overrides style guide).{style_line}
 - Respect \"max_chars_per_line\"/\"max_lines\" (break with \\n, exclude ⟦n⟧; shorten if needed) and \"max_chars\" (single line, exclude ⟦n⟧).
 - \"context\" (if present) is reference only; do not translate or return it.
 - Return ONE JSON object only (no code fence/commentary): {{\"0\":\"translation\",\"1\":\"translation\"}} keyed by item id."
-    );
+    )
+}
 
-    let mut cns: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+pub fn build_messages_with_system(
+    system: String,
+    units: &[PromptUnit],
+    context: &[String],
+) -> Vec<ChatMessage> {
+    let mut cns: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut gls: BTreeMap<&str, &str> = BTreeMap::new();
     for u in units {
         for (a, b) in &u.notes {
-            cns.insert(a.clone(), b.clone());
+            cns.insert(a.as_str(), b.as_str());
+        }
+        for (a, b) in &u.terms {
+            gls.insert(a.as_str(), b.as_str());
         }
     }
-    let items: Vec<Value> = units
+
+    #[derive(Serialize)]
+    struct SimOut<'a> {
+        from: &'a str,
+        to: &'a str,
+    }
+    #[derive(Serialize)]
+    struct NoteOut<'a> {
+        name: &'a str,
+        note: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ItemOut<'a> {
+        id: i64,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        speaker: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        similar: Option<SimOut<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_chars_per_line: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_lines: Option<usize>,
+        #[serde(skip_serializing_if = "is_zero")]
+        max_chars: usize,
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct PayloadOut<'a> {
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        context: &'a [String],
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        glossary: BTreeMap<&'a str, &'a str>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        character_notes: Vec<NoteOut<'a>>,
+        items: Vec<ItemOut<'a>>,
+    }
+    fn is_zero(n: &usize) -> bool {
+        *n == 0
+    }
+
+    let items: Vec<ItemOut<'_>> = units
         .iter()
-        .map(|u| {
-            let mut m = Map::new();
-            m.insert("id".to_string(), json!(u.id));
-            if !u.speaker.is_empty() {
-                m.insert("speaker".to_string(), json!(u.speaker));
-            }
-            if !u.terms.is_empty() {
-                let gl: Vec<Value> = u.terms.iter().map(|(f, t)| json!({ "from": f, "to": t })).collect();
-                m.insert("glossary".to_string(), Value::Array(gl));
-            }
-            if let Some((ref f, ref t)) = u.similar {
-                m.insert("similar".to_string(), json!({ "from": f, "to": t }));
-            }
-            if let Some(ref h) = u.hint {
-                m.insert("note".to_string(), json!(h));
-            }
-            if let Some((line, lines)) = u.limit {
-                m.insert("max_chars_per_line".to_string(), json!(line));
-                m.insert("max_lines".to_string(), json!(lines));
-            }
-            if u.max_chars > 0 {
-                m.insert("max_chars".to_string(), json!(u.max_chars));
-            }
-            m.insert("text".to_string(), json!(u.text));
-            Value::Object(m)
+        .map(|u| ItemOut {
+            id: u.id,
+            speaker: u.speaker.as_str(),
+            similar: u
+                .similar
+                .as_ref()
+                .map(|(f, t)| SimOut { from: f, to: t }),
+            note: u.hint.as_deref(),
+            max_chars_per_line: u.limit.map(|(l, _)| l),
+            max_lines: u.limit.map(|(_, ls)| ls),
+            max_chars: u.max_chars,
+            text: u.text.as_str(),
         })
         .collect();
-
-    let mut payload = Map::new();
-    if !context.is_empty() {
-        payload.insert("context".to_string(), json!(context));
-    }
-    if !cns.is_empty() {
-        let notes_arr: Vec<Value> = cns
-            .into_iter()
-            .map(|(name, note)| json!({ "name": name, "note": note }))
-            .collect();
-        payload.insert("character_notes".to_string(), Value::Array(notes_arr));
-    }
-    payload.insert("items".to_string(), Value::Array(items));
+    let character_notes: Vec<NoteOut<'_>> = cns
+        .into_iter()
+        .map(|(name, note)| NoteOut { name, note })
+        .collect();
+    let payload = PayloadOut {
+        context,
+        glossary: gls,
+        character_notes,
+        items,
+    };
+    let user_content = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
 
     vec![
         ChatMessage {
@@ -238,9 +290,19 @@ Rules:
         },
         ChatMessage {
             role: "user".to_string(),
-            content: Value::Object(payload).to_string(),
+            content: user_content,
         },
     ]
+}
+
+pub fn build_messages(
+    src: &str,
+    tgt: &str,
+    units: &[PromptUnit],
+    context: &[String],
+    style: &str,
+) -> Vec<ChatMessage> {
+    build_messages_with_system(build_system_prompt(src, tgt, style), units, context)
 }
 
 fn supports_openrouter_cache_control(model: &str) -> bool {
@@ -280,11 +342,79 @@ pub fn format_messages_json(
     Value::Array(arr)
 }
 
+/// Precomputed per-run request metadata eliminating repeated URL/regex/JSON parsing per batch.
+#[derive(Clone)]
+pub struct PreparedRequestCtx {
+    pub endpoint: String,
+    pub openrouter: bool,
+    pub is_reasoner: bool,
+    pub supports_cache_ctrl: bool,
+    pub extra: Map<String, Value>,
+    pub cap_from_extra: bool,
+    pub has_reasoning_extra: bool,
+    pub has_response_format_extra: bool,
+    pub system_prompt: String,
+}
+
+impl PreparedRequestCtx {
+    pub fn build(cfg: &GlobalConfig, src: &str, tgt: &str, style: &str) -> Result<Self, LlmErrDetail> {
+        if !url_ok(&cfg.base_url) {
+            return Err(LlmErrDetail::fatal(ui_msg::URL_BAD));
+        }
+        let mut extra = Map::new();
+        if !cfg.extra_body.trim().is_empty() {
+            let parsed: Value = serde_json::from_str(&cfg.extra_body).map_err(|_| {
+                LlmErrDetail::fatal("Body tambahan di Pengaturan bukan objek JSON yang valid")
+            })?;
+            let Some(obj) = parsed.as_object() else {
+                return Err(LlmErrDetail::fatal(
+                    "Body tambahan di Pengaturan bukan objek JSON yang valid",
+                ));
+            };
+            extra = obj.clone();
+            extra.remove("model");
+            extra.remove("messages");
+        }
+        static REASONER: OnceLock<Regex> = OnceLock::new();
+        let is_reasoner = REASONER
+            .get_or_init(|| {
+                Regex::new(r"(?i)gpt-oss|(?:^|[/:_-])o[134](?:-|$)|deepseek-?r1|qwq|magistral|reasoner")
+                    .unwrap()
+            })
+            .is_match(&cfg.model);
+        let openrouter = is_openrouter(&cfg.base_url);
+        let supports_cache_ctrl = openrouter && supports_openrouter_cache_control(&cfg.model);
+        let cap_from_extra =
+            extra.contains_key("max_tokens") || extra.contains_key("max_completion_tokens");
+        let has_reasoning_extra =
+            extra.contains_key("reasoning_effort") || extra.contains_key("reasoning");
+        let has_response_format_extra = extra.contains_key("response_format");
+        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let system_prompt = if src.is_empty() {
+            String::new()
+        } else {
+            build_system_prompt(src, tgt, style)
+        };
+        Ok(Self {
+            endpoint,
+            openrouter,
+            is_reasoner,
+            supports_cache_ctrl,
+            extra,
+            cap_from_extra,
+            has_reasoning_extra,
+            has_response_format_extra,
+            system_prompt,
+        })
+    }
+}
+
 pub struct LlmClient {
-    http: Client,
-    cap_boost_x100: AtomicU64,
-    no_effort: AtomicBool,
-    no_cache_ctrl: AtomicBool,
+    http: Arc<OnceLock<Client>>,
+    cap_boost_x100: Arc<AtomicU64>,
+    no_effort: Arc<AtomicBool>,
+    no_cache_ctrl: Arc<AtomicBool>,
+    no_json_mode: Arc<AtomicBool>,
 }
 
 impl Default for LlmClient {
@@ -294,17 +424,27 @@ impl Default for LlmClient {
 }
 
 impl LlmClient {
+    /// Lightweight constructor: defers `reqwest::Client` / TLS root cert loading until first request
+    /// so app cold start is not blocked on `rustls` initialization.
     pub fn new() -> Self {
-        let http = Client::builder()
-            .use_rustls_tls()
-            .build()
-            .expect("reqwest rustls client");
         Self {
-            http,
-            cap_boost_x100: AtomicU64::new(100),
-            no_effort: AtomicBool::new(false),
-            no_cache_ctrl: AtomicBool::new(false),
+            http: Arc::new(OnceLock::new()),
+            cap_boost_x100: Arc::new(AtomicU64::new(100)),
+            no_effort: Arc::new(AtomicBool::new(false)),
+            no_cache_ctrl: Arc::new(AtomicBool::new(false)),
+            no_json_mode: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn http_client(&self) -> &Client {
+        self.http.get_or_init(|| {
+            Client::builder()
+                .use_rustls_tls()
+                .connect_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .expect("reqwest rustls client")
+        })
     }
 
     pub fn cap_boost(&self) -> f64 {
@@ -317,20 +457,26 @@ impl LlmClient {
 
     pub fn clone_shared(&self) -> Self {
         Self {
-            http: self.http.clone(),
-            cap_boost_x100: AtomicU64::new(self.cap_boost_x100.load(Ordering::Relaxed)),
-            no_effort: AtomicBool::new(self.no_effort.load(Ordering::Relaxed)),
-            no_cache_ctrl: AtomicBool::new(self.no_cache_ctrl.load(Ordering::Relaxed)),
+            http: Arc::clone(&self.http),
+            cap_boost_x100: Arc::clone(&self.cap_boost_x100),
+            no_effort: Arc::clone(&self.no_effort),
+            no_cache_ctrl: Arc::clone(&self.no_cache_ctrl),
+            no_json_mode: Arc::clone(&self.no_json_mode),
         }
     }
 
     pub fn sync_from_shared(&self, other: &Self) {
         self.cap_boost_x100
-            .store(other.cap_boost_x100.load(Ordering::Relaxed), Ordering::Relaxed);
-        self.no_effort
-            .store(other.no_effort.load(Ordering::Relaxed), Ordering::Relaxed);
-        self.no_cache_ctrl
-            .store(other.no_cache_ctrl.load(Ordering::Relaxed), Ordering::Relaxed);
+            .fetch_max(other.cap_boost_x100.load(Ordering::Relaxed), Ordering::Relaxed);
+        if other.no_effort.load(Ordering::Relaxed) {
+            self.no_effort.store(true, Ordering::Relaxed);
+        }
+        if other.no_cache_ctrl.load(Ordering::Relaxed) {
+            self.no_cache_ctrl.store(true, Ordering::Relaxed);
+        }
+        if other.no_json_mode.load(Ordering::Relaxed) {
+            self.no_json_mode.store(true, Ordering::Relaxed);
+        }
     }
 
     pub async fn chat(
@@ -340,67 +486,77 @@ impl LlmClient {
         messages: &[ChatMessage],
         cancel: &CancellationToken,
     ) -> Result<LlmResponse, LlmErrDetail> {
+        let ctx = PreparedRequestCtx::build(cfg, "", "", "")?;
+        self.chat_prepared(cfg, &ctx, api_key, messages, false, cancel)
+            .await
+    }
+
+    pub async fn chat_prepared(
+        &self,
+        cfg: &GlobalConfig,
+        ctx: &PreparedRequestCtx,
+        api_key: &str,
+        messages: &[ChatMessage],
+        expect_json: bool,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse, LlmErrDetail> {
         if api_key.trim().is_empty() {
             return Err(LlmErrDetail::fatal(ui_msg::NO_KEY));
-        }
-        if !url_ok(&cfg.base_url) {
-            return Err(LlmErrDetail::fatal(ui_msg::URL_BAD));
-        }
-
-        let mut extra = Map::new();
-        if !cfg.extra_body.trim().is_empty() {
-            let parsed: Value = serde_json::from_str(&cfg.extra_body)
-                .map_err(|_| LlmErrDetail::fatal("Body tambahan di Pengaturan bukan objek JSON yang valid"))?;
-            let Some(obj) = parsed.as_object() else {
-                return Err(LlmErrDetail::fatal("Body tambahan di Pengaturan bukan objek JSON yang valid"));
-            };
-            extra = obj.clone();
-            extra.remove("model");
-            extra.remove("messages");
         }
 
         let boost = self.cap_boost();
         let last_len = messages.last().map(|m| m.content.chars().count()).unwrap_or(0);
-        let auto_cap = (((last_len as f64 / 1.5).ceil() + 4000.0).max(6000.0) * boost)
-            .round()
-            .min(16000.0) as u32;
-        let cap_tok = if cfg.max_tokens > 0 { cfg.max_tokens } else { auto_cap };
-        let cap_from_extra = extra.contains_key("max_tokens") || extra.contains_key("max_completion_tokens");
+        // Scale floor proportionally to payload size instead of reserving 6000 TPM on 1-item retries.
+        let auto_cap = if expect_json {
+            (((last_len as f64 / 1.4).ceil() + 1200.0).max(2048.0) * boost)
+                .round()
+                .min(16000.0) as u32
+        } else {
+            (((last_len as f64 / 1.5).ceil() + 256.0).max(256.0) * boost)
+                .round()
+                .min(4000.0) as u32
+        };
+        let cap_tok = if cfg.max_tokens > 0 {
+            cfg.max_tokens
+        } else {
+            auto_cap
+        };
 
-        static REASONER: OnceLock<Regex> = OnceLock::new();
-        let is_reasoner = REASONER
-            .get_or_init(|| Regex::new(r"(?i)gpt-oss|(?:^|[/:_-])o[134](?:-|$)|deepseek-?r1|qwq|magistral|reasoner").unwrap())
-            .is_match(&cfg.model);
-        let openrouter = is_openrouter(&cfg.base_url);
         let send_effort = !self.no_effort.load(Ordering::Relaxed)
-            && is_reasoner
-            && !openrouter
-            && !extra.contains_key("reasoning_effort")
-            && !extra.contains_key("reasoning");
-        let allow_cache_ctrl = !self.no_cache_ctrl.load(Ordering::Relaxed);
-        let sent_cache_ctrl = openrouter && allow_cache_ctrl && supports_openrouter_cache_control(&cfg.model);
+            && ctx.is_reasoner
+            && !ctx.openrouter
+            && !ctx.has_reasoning_extra;
+        let sys_len = messages.first().map(|m| m.content.len()).unwrap_or(0);
+        // Skip cache_control when system prompt is far below typical 1024-token cache minimums.
+        let allow_cache_ctrl = !self.no_cache_ctrl.load(Ordering::Relaxed) && sys_len >= 3200;
+        let sent_cache_ctrl = ctx.supports_cache_ctrl && allow_cache_ctrl;
+        let sent_json_mode = expect_json
+            && !self.no_json_mode.load(Ordering::Relaxed)
+            && !ctx.has_response_format_extra;
 
-        let mut body = Map::new();
+        let mut body = Map::with_capacity(8 + ctx.extra.len());
         body.insert("model".to_string(), json!(cfg.model));
         body.insert("temperature".to_string(), json!(cfg.temperature));
         body.insert(
             "messages".to_string(),
-            format_messages_json(messages, openrouter, &cfg.model, allow_cache_ctrl),
+            format_messages_json(messages, ctx.openrouter, &cfg.model, allow_cache_ctrl),
         );
-        if !cap_from_extra {
+        if !ctx.cap_from_extra {
             body.insert("max_tokens".to_string(), json!(cap_tok));
         }
-        if cfg.fast && openrouter {
+        if sent_json_mode {
+            body.insert("response_format".to_string(), json!({ "type": "json_object" }));
+        }
+        if cfg.fast && ctx.openrouter {
             body.insert("reasoning".to_string(), json!({ "enabled": false }));
         }
         if send_effort {
             body.insert("reasoning_effort".to_string(), json!("low"));
         }
-        for (k, v) in extra {
-            body.insert(k, v);
+        for (k, v) in &ctx.extra {
+            body.insert(k.clone(), v.clone());
         }
 
-        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
         let timeout_sec = if cfg.timeout >= 10 {
             cfg.timeout
         } else {
@@ -408,8 +564,8 @@ impl LlmClient {
         };
 
         let req_fut = self
-            .http
-            .post(&endpoint)
+            .http_client()
+            .post(&ctx.endpoint)
             .bearer_auth(api_key)
             .json(&Value::Object(body))
             .timeout(Duration::from_secs(timeout_sec))
@@ -419,6 +575,18 @@ impl LlmClient {
             _ = cancel.cancelled() => return Err(LlmErrDetail::aborted()),
             r = req_fut => match r {
                 Ok(resp) => resp,
+                Err(e) if e.is_connect() => {
+                    return Err(LlmErrDetail {
+                        message: ui_msg::NET.to_string(),
+                        status: 0,
+                        fatal: false,
+                        aborted: false,
+                        retry_after_ms: None,
+                        split: false,
+                        no_retry: false,
+                        usage: None,
+                    });
+                }
                 Err(e) if e.is_timeout() => {
                     return Err(LlmErrDetail {
                         message: ui_msg::TIMEOUT.to_string(),
@@ -469,7 +637,10 @@ impl LlmClient {
                 } else {
                     format!(": {}", detail.chars().take(160).collect::<String>())
                 };
-                return Err(LlmErrDetail::fatal(format!("{} ({status}{suffix})", ui_msg::KEY_BAD)));
+                return Err(LlmErrDetail::fatal(format!(
+                    "{} ({status}{suffix})",
+                    ui_msg::KEY_BAD
+                )));
             }
             if status == 402 {
                 return Err(LlmErrDetail::fatal(ui_msg::CREDIT));
@@ -483,7 +654,28 @@ impl LlmClient {
             {
                 self.no_cache_ctrl.store(true, Ordering::Relaxed);
                 return Err(LlmErrDetail {
-                    message: "Provider tidak menerima cache_control; diulang tanpa cache_control".to_string(),
+                    message: "Provider tidak menerima cache_control; diulang tanpa cache_control"
+                        .to_string(),
+                    status,
+                    fatal: false,
+                    aborted: false,
+                    retry_after_ms: Some(0),
+                    split: false,
+                    no_retry: false,
+                    usage: None,
+                });
+            }
+            static RE_JSON_MODE: OnceLock<Regex> = OnceLock::new();
+            if sent_json_mode
+                && status == 400
+                && RE_JSON_MODE
+                    .get_or_init(|| Regex::new(r"(?i)response_format|json_object|json mode").unwrap())
+                    .is_match(&detail)
+            {
+                self.no_json_mode.store(true, Ordering::Relaxed);
+                return Err(LlmErrDetail {
+                    message: "Provider tidak menerima response_format json_object; diulang tanpa mode JSON"
+                        .to_string(),
                     status,
                     fatal: false,
                     aborted: false,
@@ -502,7 +694,8 @@ impl LlmClient {
             {
                 self.no_effort.store(true, Ordering::Relaxed);
                 return Err(LlmErrDetail {
-                    message: "Provider tidak menerima reasoning_effort; diulang tanpa field itu".to_string(),
+                    message: "Provider tidak menerima reasoning_effort; diulang tanpa field itu"
+                        .to_string(),
                     status,
                     fatal: false,
                     aborted: false,
@@ -514,7 +707,9 @@ impl LlmClient {
             }
             static RE_FATAL_MSG: OnceLock<Regex> = OnceLock::new();
             let is_fatal_msg = RE_FATAL_MSG
-                .get_or_init(|| Regex::new(r"(?i)model|api.?key|auth|credit|quota|billing|permission").unwrap())
+                .get_or_init(|| {
+                    Regex::new(r"(?i)model|api.?key|auth|credit|quota|billing|permission").unwrap()
+                })
                 .is_match(&detail);
             let split = (matches!(status, 400 | 413 | 422) && !is_fatal_msg)
                 || matches!(status, 408 | 504 | 524);
@@ -555,12 +750,18 @@ impl LlmClient {
             })?,
         };
         let usage = TokenUsageMeta {
-            prompt_tokens: j.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-            completion_tokens: j.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+            prompt_tokens: j
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            completion_tokens: j
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         };
         if j.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
             let next = ((boost * 1.5).min(2.0) * 100.0).round() as u64;
-            self.cap_boost_x100.store(next, Ordering::Relaxed);
+            self.cap_boost_x100.fetch_max(next, Ordering::Relaxed);
             return Err(LlmErrDetail {
                 message: ui_msg::TOO_LONG.to_string(),
                 status,
@@ -572,7 +773,10 @@ impl LlmClient {
                 usage: Some(usage),
             });
         }
-        let Some(raw_text) = j.pointer("/choices/0/message/content").and_then(Value::as_str) else {
+        let Some(raw_text) = j
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+        else {
             return Err(LlmErrDetail {
                 message: ui_msg::BAD_RESP.to_string(),
                 status,
@@ -584,12 +788,16 @@ impl LlmClient {
                 usage: Some(usage),
             });
         };
-        static THINK_RE: OnceLock<Regex> = OnceLock::new();
-        let cleaned = THINK_RE
-            .get_or_init(|| Regex::new(r"(?is)<think(?:ing)?>[\s\S]*?</think(?:ing)?>").unwrap())
-            .replace_all(raw_text, "")
-            .trim()
-            .to_string();
+        let cleaned = if contains_ascii_ci(raw_text, "<think") {
+            static THINK_RE: OnceLock<Regex> = OnceLock::new();
+            THINK_RE
+                .get_or_init(|| Regex::new(r"(?is)<think(?:ing)?>[\s\S]*?</think(?:ing)?>").unwrap())
+                .replace_all(raw_text, "")
+                .trim()
+                .to_string()
+        } else {
+            raw_text.trim().to_string()
+        };
         if cleaned.is_empty() {
             return Err(LlmErrDetail {
                 message: ui_msg::BAD_RESP.to_string(),

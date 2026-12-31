@@ -12,9 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -28,7 +25,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,12 +32,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import id.rpgtl.app.R
 import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.ui.common.CompactButtonPadding
 import id.rpgtl.app.ui.common.KeyValueRow
@@ -53,14 +52,17 @@ import id.rpgtl.app.ui.common.formatCount
 import id.rpgtl.app.ui.theme.ControlShape
 import java.util.Locale
 
+private val FIX_ROUND_OPTIONS = listOf(0u, 1u, 2u)
+private val MSG_WRAP_OPTIONS = listOf("tag" to "Beri <WordWrap>", "off" to "Matikan wrap")
+
 @Composable
 fun PengaturanScreen(
     vm: PengaturanViewModel = viewModel(),
 ) {
-    val state by vm.state.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
     val app = LocalContext.current.applicationContext as RpgtlApp
-    val keyWarning by app.keyWarningFlow.collectAsState()
-    val activePid by app.activeProjectIdFlow.collectAsState()
+    val keyWarning by app.keyWarningFlow.collectAsStateWithLifecycle()
+    val activePid by app.activeProjectIdFlow.collectAsStateWithLifecycle()
     var showKey by remember { mutableStateOf(false) }
 
     LaunchedEffect(activePid) {
@@ -109,7 +111,9 @@ fun PengaturanScreen(
                     trailingIcon = {
                         IconButton(onClick = { showKey = !showKey }) {
                             Icon(
-                                imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                painter = painterResource(
+                                    if (showKey) R.drawable.ic_visibility_off else R.drawable.ic_visibility,
+                                ),
                                 contentDescription = if (showKey) "Sembunyikan API Key" else "Tampilkan API Key",
                             )
                         }
@@ -264,7 +268,7 @@ fun PengaturanScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0u, 1u, 2u).forEach { r ->
+                    FIX_ROUND_OPTIONS.forEach { r ->
                         FilterChip(
                             selected = g.fixRounds == r,
                             onClick = { vm.updateGlobal { it.copy(fixRounds = r) } },
@@ -467,7 +471,7 @@ fun PengaturanScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("tag" to "Beri <WordWrap>", "off" to "Matikan wrap").forEach { (code, label) ->
+                    MSG_WRAP_OPTIONS.forEach { (code, label) ->
                         FilterChip(
                             selected = pcfg.msgWrap == code,
                             onClick = { vm.updateProjectCfg { it.copy(msgWrap = code) } },

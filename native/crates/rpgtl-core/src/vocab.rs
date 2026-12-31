@@ -67,7 +67,7 @@ pub const ESC_FAST_PATTERN: &str = concat!(
     r"|[¥￥]"
 );
 
-fn esc_fast_regex() -> &'static Regex {
+pub(crate) fn esc_fast_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(ESC_FAST_PATTERN).expect("ESC_FAST_PATTERN must compile"))
 }
@@ -111,19 +111,22 @@ pub fn safe_fancy_replace_all(re: &FancyRegex, s: &str, replacement: &str) -> St
                     }
                     rep.push(c);
                 }
-                (m.start(), m.end(), rep)
+                (m.start(), m.end(), Some(rep))
             })
         } else {
             re.find_from_pos(s, last)
                 .ok()
                 .flatten()
-                .map(|m| (m.start(), m.end(), replacement.to_string()))
+                .map(|m| (m.start(), m.end(), None))
         };
         let Some((start, end, rep)) = matched else {
             break;
         };
         out.push_str(&s[last..start]);
-        out.push_str(&rep);
+        match rep {
+            Some(r) => out.push_str(&r),
+            None => out.push_str(replacement),
+        }
         if end == start {
             if let Some(ch) = s[end..].chars().next() {
                 let next = end + ch.len_utf8();
@@ -155,6 +158,9 @@ pub fn replace_esc(s: &str, replacement: &str) -> String {
 }
 
 pub fn is_ja(s: &str) -> bool {
+    if s.is_ascii() {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[\u{3040}-\u{30ff}\u{3400}-\u{9fff}]").unwrap())
         .is_match(s)
@@ -169,39 +175,28 @@ pub struct LangInfo {
     pub en: f64,
 }
 
-pub fn lang_info(t: &str) -> LangInfo {
+#[inline]
+fn to_lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_uppercase() && b.is_ascii()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_lowercase())
+    }
+}
+
+pub(crate) fn lang_info_fast(t: &str) -> (Option<&'static str>, bool, bool, f64, f64) {
     static JA_RE: OnceLock<Regex> = OnceLock::new();
     static WORD_RE: OnceLock<Regex> = OnceLock::new();
     static ID_SUF: OnceLock<Regex> = OnceLock::new();
     static EN_SUF: OnceLock<Regex> = OnceLock::new();
 
-    let ja_count = JA_RE
-        .get_or_init(|| Regex::new(r"[\u{3040}-\u{30ff}\u{3400}-\u{9fff}]").unwrap())
-        .find_iter(t)
-        .count();
-    let raw: Vec<&str> = WORD_RE
-        .get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap())
-        .find_iter(t)
-        .map(|m| m.as_str())
-        .collect();
-    let lat = raw.len();
-    if ja_count > 0 {
-        return LangInfo {
-            lang: Some("ja".to_string()),
-            mixed: lat > 0,
-            sure: true,
-            id: 0.0,
-            en: 0.0,
-        };
-    }
-    if raw.is_empty() {
-        return LangInfo {
-            lang: None,
-            mixed: false,
-            sure: false,
-            id: 0.0,
-            en: 0.0,
-        };
+    let word_re = WORD_RE.get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap());
+    if !t.is_ascii()
+        && JA_RE
+            .get_or_init(|| Regex::new(r"[\u{3040}-\u{30ff}\u{3400}-\u{9fff}]").unwrap())
+            .is_match(t)
+    {
+        return (Some("ja"), word_re.is_match(t), true, 0.0, 0.0);
     }
 
     let v = vocab();
@@ -212,11 +207,14 @@ pub fn lang_info(t: &str) -> LangInfo {
         Regex::new(r"^[a-z]{3,}(?:tion|ment|ness|ous|ful|ly|ed)$").unwrap()
     });
 
+    let mut lat = 0usize;
     let mut id_score = 0.0_f64;
     let mut en_score = 0.0_f64;
-    for r in raw {
-        let x = r.to_lowercase();
-        let xs = x.as_str();
+    for m in word_re.find_iter(t) {
+        lat += 1;
+        let r = m.as_str();
+        let x = to_lower_cow(r);
+        let xs = x.as_ref();
         if (v.id_w.contains(xs) || v.id_x.contains(xs))
             && !(v.id_ambig.contains(xs) && r != xs)
         {
@@ -231,24 +229,27 @@ pub fn lang_info(t: &str) -> LangInfo {
         }
     }
 
+    if lat == 0 {
+        return (None, false, false, 0.0, 0.0);
+    }
     let lang = if id_score > en_score { "id" } else { "en" };
     let sure = (id_score - en_score).abs() >= 1.5 || (lat >= 4 && id_score != en_score);
+    (Some(lang), false, sure, id_score, en_score)
+}
+
+pub fn lang_info(t: &str) -> LangInfo {
+    let (lang, mixed, sure, id, en) = lang_info_fast(t);
     LangInfo {
-        lang: Some(lang.to_string()),
-        mixed: false,
+        lang: lang.map(str::to_string),
+        mixed,
         sure,
-        id: id_score,
-        en: en_score,
+        id,
+        en,
     }
 }
 
 pub fn detect_lang(t: &str) -> Option<&'static str> {
-    match lang_info(t).lang.as_deref() {
-        Some("ja") => Some("ja"),
-        Some("en") => Some("en"),
-        Some("id") => Some("id"),
-        _ => None,
-    }
+    lang_info_fast(t).0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,16 +260,18 @@ pub struct LangSkipGroup {
 
 pub type LangSkipStats = HashMap<String, LangSkipGroup>;
 
-pub fn lang_allowed(original: &str, src: &str, stats: Option<&mut LangSkipStats>) -> bool {
+pub fn lang_allowed_stripped(
+    stripped_trimmed: &str,
+    src: &str,
+    stats: Option<&mut LangSkipStats>,
+) -> bool {
     if src != "en" {
         return true;
     }
-    let stripped = replace_esc(original, "");
-    let t = stripped.trim();
-    let r = lang_info(t);
-    let why = match r.lang.as_deref() {
+    let (lang, mixed, _, _, _) = lang_info_fast(stripped_trimmed);
+    let why = match lang {
         Some("ja") => {
-            if r.mixed {
+            if mixed {
                 Some("mix")
             } else {
                 Some("ja")
@@ -284,11 +287,37 @@ pub fn lang_allowed(original: &str, src: &str, stats: Option<&mut LangSkipStats>
         let g = st.entry(why.to_string()).or_default();
         g.n += 1;
         if g.samples.len() < 3 {
-            let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            let norm = stripped_trimmed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             g.samples.push(norm.chars().take(40).collect());
         }
     }
     false
+}
+
+pub fn lang_allowed(original: &str, src: &str, stats: Option<&mut LangSkipStats>) -> bool {
+    if src != "en" {
+        return true;
+    }
+    let stripped = replace_esc(original, "");
+    lang_allowed_stripped(stripped.trim(), src, stats)
+}
+
+fn en_has_with_suffix(stem: &str, ch: u8, en: &HashSet<&'static str>) -> bool {
+    if stem.len() + 1 <= 64 {
+        let mut buf = [0u8; 64];
+        buf[..stem.len()].copy_from_slice(stem.as_bytes());
+        buf[stem.len()] = ch;
+        if let Ok(cand) = std::str::from_utf8(&buf[..stem.len() + 1]) {
+            return cand.len() >= 3 && en.contains(cand);
+        }
+    }
+    let mut cand = String::with_capacity(stem.len() + 1);
+    cand.push_str(stem);
+    cand.push(ch as char);
+    cand.len() >= 3 && en.contains(cand.as_str())
 }
 
 pub fn en_has(word: &str) -> bool {
@@ -312,16 +341,12 @@ pub fn en_has(word: &str) -> bool {
         return en_has(s);
     }
     if let Some(s) = k.strip_suffix("ies") {
-        let mut cand = s.to_string();
-        cand.push('y');
-        if ok(&cand) {
+        if en_has_with_suffix(s, b'y', en) {
             return true;
         }
     }
     if let Some(s) = k.strip_suffix("ing") {
-        let mut cand = s.to_string();
-        cand.push('e');
-        if un(s) || ok(&cand) {
+        if un(s) || en_has_with_suffix(s, b'e', en) {
             return true;
         }
     }
@@ -365,20 +390,29 @@ pub fn en_has(word: &str) -> bool {
 pub fn english_words(t: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let v = vocab();
-    let cleaned = replace_esc(t, " ");
-    let mut seen = HashSet::new();
+    let cleaned = if may_have_esc(t) {
+        std::borrow::Cow::Owned(replace_esc(t, " "))
+    } else {
+        std::borrow::Cow::Borrowed(t)
+    };
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for m in RE.get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap()).find_iter(&cleaned) {
-        let k = m.as_str().to_lowercase();
-        let k = k.trim_matches('\'');
-        if k.len() >= 3
-            && !v.id_w.contains(k)
-            && !v.id_x.contains(k)
-            && !v.en_skip.contains(k)
-            && en_has(k)
-            && seen.insert(k.to_string())
+        let raw = m.as_str().trim_matches('\'');
+        if raw.len() < 3 {
+            continue;
+        }
+        let k = to_lower_cow(raw);
+        let ks = k.as_ref();
+        if !v.id_w.contains(ks)
+            && !v.id_x.contains(ks)
+            && !v.en_skip.contains(ks)
+            && en_has(ks)
+            && !seen.contains(ks)
         {
-            out.push(k.to_string());
+            let owned = k.into_owned();
+            seen.insert(owned.clone());
+            out.push(owned);
         }
     }
     out
@@ -386,6 +420,10 @@ pub fn english_words(t: &str) -> Vec<String> {
 
 pub fn english_left(t: &str, tgt: &str, orig: &str) -> Vec<String> {
     if tgt == "en" {
+        return Vec::new();
+    }
+    let words = english_words(t);
+    if words.is_empty() {
         return Vec::new();
     }
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -398,10 +436,7 @@ pub fn english_left(t: &str, tgt: &str, orig: &str) -> Vec<String> {
             names.insert(cap[2].to_lowercase());
         }
     }
-    let ws: Vec<String> = english_words(t)
-        .into_iter()
-        .filter(|k| !names.contains(k))
-        .collect();
+    let ws: Vec<String> = words.into_iter().filter(|k| !names.contains(k)).collect();
     if ws.len() >= 2 || (ws.len() == 1 && ws[0].len() >= 4) {
         ws
     } else {
@@ -410,15 +445,27 @@ pub fn english_left(t: &str, tgt: &str, orig: &str) -> Vec<String> {
 }
 
 pub fn garbled(t: &str, orig: &str) -> Vec<String> {
+    if !t.bytes().any(|b| b == b'_' || b.is_ascii_uppercase()) {
+        return Vec::new();
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?:^|\s)_[A-Za-z]{2,}|\b[A-Z]{5,}\b").unwrap())
         .find_iter(t)
-        .map(|m| m.as_str().trim().to_string())
-        .filter(|x| !orig.contains(x.as_str()))
+        .filter_map(|m| {
+            let s = m.as_str().trim();
+            if !orig.contains(s) {
+                Some(s.to_string())
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
 pub fn stray(t: &str) -> bool {
+    if t.is_ascii() {
+        return false;
+    }
     static STRIP: OnceLock<Regex> = OnceLock::new();
     static OTHER: OnceLock<Regex> = OnceLock::new();
     let cleaned = STRIP
@@ -530,6 +577,9 @@ fn kana_run(run: &str) -> String {
 }
 
 pub fn fix_kana(t: &str) -> String {
+    if t.is_ascii() {
+        return t.to_string();
+    }
     static KANJI: OnceLock<Regex> = OnceLock::new();
     static KRUN: OnceLock<Regex> = OnceLock::new();
     if KANJI.get_or_init(|| Regex::new(r"[\u{3400}-\u{9fff}]").unwrap()).is_match(t) {
@@ -542,8 +592,16 @@ pub fn fix_kana(t: &str) -> String {
     let mut sentence = false;
     let r = krun.replace_all(t, |caps: &regex::Captures| {
         let run = &caps[0];
-        let char_len = run.chars().count();
-        let uniq = run.chars().collect::<HashSet<_>>().len();
+        let mut char_len = 0usize;
+        let mut seen_chars = ['\0'; 5];
+        let mut uniq = 0usize;
+        for c in run.chars() {
+            char_len += 1;
+            if uniq < 5 && !seen_chars[..uniq].contains(&c) {
+                seen_chars[uniq] = c;
+                uniq += 1;
+            }
+        }
         if char_len >= 8 && uniq >= 5 {
             sentence = true;
             run.to_string()
@@ -558,25 +616,25 @@ pub fn fix_kana(t: &str) -> String {
     }
 }
 
-fn name_in_orig(orig: &str, w: &str) -> bool {
+fn name_in_orig_stripped(src: &str, w: &str) -> bool {
     let first = match w.chars().next() {
         Some(c) => c,
         None => return false,
     };
-    if first.to_lowercase().to_string() == first.to_string() {
+    if first.to_lowercase().eq(std::iter::once(first)) {
         return false;
     }
-    let src = replace_esc(orig, " ");
-    let pat = format!(r"(?<!\p{{L}}){}(?!\p{{L}})", regex::escape(w));
-    let Ok(re) = FancyRegex::new(&pat) else {
-        return false;
-    };
     static SUF_RE: OnceLock<Regex> = OnceLock::new();
     let suf_re = SUF_RE.get_or_init(|| Regex::new(r"^[-\u{2019}']\p{L}").unwrap());
-    let mut start = 0;
-    while let Ok(Some(m)) = re.find_from_pos(&src, start) {
-        let before = &src[..m.start()];
-        let after = &src[m.end()..];
+    for (start, matched) in src.match_indices(w) {
+        let end = start + matched.len();
+        let before = &src[..start];
+        let after = &src[end..];
+        if before.chars().next_back().is_some_and(char::is_alphabetic)
+            || after.chars().next().is_some_and(char::is_alphabetic)
+        {
+            continue;
+        }
         let line_start = before.rsplit('\n').next().unwrap_or(before).trim().is_empty();
         let line_end = after.split('\n').next().unwrap_or(after).trim().is_empty();
         if suf_re.is_match(after) {
@@ -586,16 +644,13 @@ fn name_in_orig(orig: &str, w: &str) -> bool {
             return true;
         }
         let prev = before.trim_end();
-        let ends_nl = before.ends_with('\n') || prev.len() < before.len() && before[prev.len()..].contains('\n');
+        let ends_nl = before.ends_with('\n')
+            || (prev.len() < before.len() && before[prev.len()..].contains('\n'));
         if !prev.is_empty()
             && !prev.ends_with(['.', '!', '?', '…', '。', '」', '"', '”', ':'])
             && !ends_nl
         {
             return true;
-        }
-        start = m.end();
-        if start >= src.len() {
-            break;
         }
     }
     false
@@ -608,20 +663,52 @@ pub fn foreign_words(t: &str, orig: &str) -> Vec<String> {
     let accent_re = ACCENT_RE.get_or_init(|| Regex::new(r"[àâäçèéêëîïôöùûüÿœæãõñß]").unwrap());
     let v = vocab();
 
-    let t_clean = replace_esc(t, " ");
-    let o_clean = replace_esc(orig, " ").to_lowercase();
-    let ow: HashSet<&str> = word_re.find_iter(&o_clean).map(|m| m.as_str()).collect();
-    let mut seen = HashSet::new();
+    let t_clean = if may_have_esc(t) {
+        std::borrow::Cow::Owned(replace_esc(t, " "))
+    } else {
+        std::borrow::Cow::Borrowed(t)
+    };
+    let mut o_stripped: Option<std::borrow::Cow<'_, str>> = None;
+    let mut ow: Option<HashSet<String>> = None;
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for m in word_re.find_iter(&t_clean) {
         let w = m.as_str();
-        let k = w.to_lowercase();
-        if v.foreign_w.contains(k.as_str()) {
-            if !name_in_orig(orig, w) && seen.insert(k.clone()) {
-                out.push(k);
+        let k = to_lower_cow(w);
+        let ks = k.as_ref();
+        if v.foreign_w.contains(ks) {
+            let src = o_stripped.get_or_insert_with(|| {
+                if may_have_esc(orig) {
+                    std::borrow::Cow::Owned(replace_esc(orig, " "))
+                } else {
+                    std::borrow::Cow::Borrowed(orig)
+                }
+            });
+            if !name_in_orig_stripped(src.as_ref(), w) && !seen.contains(ks) {
+                let owned = k.into_owned();
+                seen.insert(owned.clone());
+                out.push(owned);
             }
-        } else if accent_re.is_match(&k) && !ow.contains(k.as_str()) && seen.insert(k.clone()) {
-            out.push(k);
+        } else if !ks.is_ascii() && accent_re.is_match(ks) {
+            let words_set = ow.get_or_insert_with(|| {
+                let src = o_stripped.get_or_insert_with(|| {
+                    if may_have_esc(orig) {
+                        std::borrow::Cow::Owned(replace_esc(orig, " "))
+                    } else {
+                        std::borrow::Cow::Borrowed(orig)
+                    }
+                });
+                let ol = src.to_lowercase();
+                word_re
+                    .find_iter(ol.as_str())
+                    .map(|m| m.as_str().to_string())
+                    .collect()
+            });
+            if !words_set.contains(ks) && !seen.contains(ks) {
+                let owned = k.into_owned();
+                seen.insert(owned.clone());
+                out.push(owned);
+            }
         }
     }
     out
@@ -631,16 +718,11 @@ pub fn left_untranslated(original: &str, translation: &str, tgt: &str) -> bool {
     if translation.trim().is_empty() {
         return false;
     }
-    if sim_norm_preserve_case(translation) == sim_norm_preserve_case(original) {
+    if translation.split_whitespace().eq(original.split_whitespace()) {
         let stripped = replace_esc(translation, "");
-        let li = lang_info(stripped.trim());
-        return li.lang.as_deref() == Some("ja")
-            || (li.sure && li.lang.as_deref().is_some_and(|l| l != tgt));
+        let (lang, _, sure, _, _) = lang_info_fast(stripped.trim());
+        return lang == Some("ja") || (sure && lang.is_some_and(|l| l != tgt));
     }
     let _ = sim_norm;
     false
-}
-
-fn sim_norm_preserve_case(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }

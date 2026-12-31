@@ -20,11 +20,33 @@ on:
         type: boolean
         default: false
 
-jobs:
-  build-android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: host-tests
+
+      - name: Run host Rust test suite
+        run: cargo test --manifest-path native/Cargo.toml
+
+  build-android-so:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,17 +60,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
-
-      - name: Run host Rust test suite
-        run: cargo test --manifest-path native/Cargo.toml
+          shared-key: android-ndk
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+      - name: Install prebuilt cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
 
       - name: Build Rust .so for Android via cargo-ndk
         working-directory: native
@@ -61,16 +81,44 @@ jobs:
             cargo ndk -t arm64-v8a -o ./android/app/src/main/jniLibs build -p rpgtl-core --release
           fi
 
-      - name: Build host cdylib and uniffi-bindgen
-        run: cargo build --manifest-path native/Cargo.toml -p rpgtl-core --lib --bin uniffi-bindgen --features bindgen
+      - name: Build uniffi-bindgen
+        run: cargo build --manifest-path native/Cargo.toml -p rpgtl-core --bin uniffi-bindgen --features bindgen
 
-      - name: Generate Kotlin UniFFI bindings
+      - name: Generate Kotlin UniFFI bindings from Android .so
         working-directory: native
         run: |
           ./target/debug/uniffi-bindgen generate \
-            --library ./target/debug/librpgtl_core.so \
+            --library ./android/app/src/main/jniLibs/arm64-v8a/librpgtl_core.so \
             --language kotlin \
             --out-dir ./android/app/build/generated/uniffi/kotlin
+
+      - name: Upload native libs & bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpgtl-native-outputs
+          retention-days: 1
+          path: |
+            native/android/app/src/main/jniLibs
+            native/android/app/build/generated/uniffi/kotlin
+
+  gradle-apk:
+    needs: [rust-tests, build-android-so]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download native libs & bindings
+        uses: actions/download-artifact@v4
+        with:
+          name: rpgtl-native-outputs
+          path: native/android/app
+
+      - name: Verify downloaded native artifacts
+        run: |
+          test -d native/android/app/src/main/jniLibs
+          test -d native/android/app/build/generated/uniffi/kotlin
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -102,31 +150,21 @@ jobs:
             echo "::warning::Secrets ANDROID_KEYSTORE_* belum lengkap; fallback ke debug keystore sementara."
           fi
 
-      - name: Run JVM unit tests and assembleDebug
+      - name: Run JVM unit tests and assemble APKs
         working-directory: native/android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ "${{ inputs.build_armeabi_v7a }}" = "true" ]; then
-            gradle testDebugUnitTest assembleDebug -PextraAbis=armeabi-v7a
-          else
-            gradle testDebugUnitTest assembleDebug
+          TASKS="testDebugUnitTest assembleDebug"
+          if [ "${{ inputs.build_release }}" = "true" ]; then
+            TASKS="$TASKS assembleRelease"
           fi
-
-      - name: Assemble release APK (optional)
-        if: ${{ inputs.build_release == true }}
-        working-directory: native/android
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
           if [ "${{ inputs.build_armeabi_v7a }}" = "true" ]; then
-            gradle assembleRelease -PextraAbis=armeabi-v7a
+            gradle $TASKS -PextraAbis=armeabi-v7a
           else
-            gradle assembleRelease
+            gradle $TASKS
           fi
 
       - name: Cleanup signing keystore

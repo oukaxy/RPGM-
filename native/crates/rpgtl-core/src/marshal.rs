@@ -1,42 +1,94 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use num_bigint::{BigInt, Sign};
-use serde_json::{json, Map, Number, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::error::RpgtlError;
 
 const MAX_DEPTH: usize = 64;
 
+#[inline]
 fn is_ascii(b: &[u8]) -> bool {
-    b.iter().all(|&x| x <= 127)
+    b.is_ascii()
 }
 
+#[inline]
 fn b64_enc(b: &[u8]) -> String {
     B64.encode(b)
 }
 
+#[inline]
 fn b64_dec(s: &str) -> Result<Vec<u8>, RpgtlError> {
     B64.decode(s)
         .map_err(|e| RpgtlError::Marshal(format!("base64 tidak valid: {e}")))
 }
 
+/// Internal ref-counted AST used during Marshal decoding so `self.objs` backreference
+/// slots are O(1) `Rc::clone` instead of multiplicative deep `Value::clone`s.
+#[derive(Clone)]
+enum MVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Arr(Vec<Rc<MVal>>),
+    Obj(Vec<(String, Rc<MVal>)>),
+}
+
+impl MVal {
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            MVal::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            MVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn into_value(rc: Rc<MVal>) -> Value {
+        let m = Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone());
+        match m {
+            MVal::Null => Value::Null,
+            MVal::Bool(b) => Value::Bool(b),
+            MVal::Int(i) => Value::Number(Number::from(i)),
+            MVal::Str(s) => Value::String(s),
+            MVal::Arr(a) => Value::Array(a.into_iter().map(Self::into_value).collect()),
+            MVal::Obj(entries) => {
+                let mut map = Map::with_capacity(entries.len());
+                for (k, v) in entries {
+                    map.insert(k, Self::into_value(v));
+                }
+                Value::Object(map)
+            }
+        }
+    }
+}
+
 enum Inner {
     Str { bytes: Vec<u8>, idx: usize },
-    UserDef { cls: String, bytes: Vec<u8> },
+    UserDef { cls: Rc<str>, bytes: Vec<u8> },
     Regexp { src: Vec<u8>, opts: u8 },
-    Val { val: Value, idx: Option<usize> },
+    Val { val: Rc<MVal>, idx: Option<usize> },
 }
 
 struct Reader<'a> {
     u8s: &'a [u8],
     p: usize,
-    syms: Vec<String>,
-    objs: Vec<Option<Value>>,
+    syms: Vec<Rc<str>>,
+    objs: Vec<Option<Rc<MVal>>>,
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     fn byte(&mut self) -> Result<u8, RpgtlError> {
         if self.p >= self.u8s.len() {
             return Err(RpgtlError::Marshal("data terpotong".to_string()));
@@ -46,6 +98,7 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    #[inline]
     fn raw(&mut self, n: usize) -> Result<&'a [u8], RpgtlError> {
         let end = self
             .p
@@ -79,28 +132,30 @@ impl<'a> Reader<'a> {
         for (i, &b) in bs.iter().enumerate() {
             v |= (b as i64) << (8 * i);
         }
-        if c > 0 {
-            Ok(v)
-        } else if n == 8 {
+        if c > 0 || n == 8 {
             Ok(v)
         } else {
             Ok(v - (1i64 << (8 * n)))
         }
     }
 
+    #[inline]
     fn len_usize(&mut self) -> Result<usize, RpgtlError> {
         let v = self.long()?;
         usize::try_from(v).map_err(|_| RpgtlError::Marshal("panjang negatif".to_string()))
     }
 
+    #[inline]
     fn bytes(&mut self) -> Result<Vec<u8>, RpgtlError> {
         let n = self.len_usize()?;
         Ok(self.raw(n)?.to_vec())
     }
 
-    fn sym_name(&mut self, depth: usize) -> Result<String, RpgtlError> {
+    fn sym_name(&mut self, depth: usize) -> Result<Rc<str>, RpgtlError> {
         if depth > MAX_DEPTH {
-            return Err(RpgtlError::Marshal("kedalaman Marshal melebihi batas".to_string()));
+            return Err(RpgtlError::Marshal(
+                "kedalaman Marshal melebihi batas".to_string(),
+            ));
         }
         let mut t = self.byte()?;
         let mut iv = false;
@@ -119,12 +174,13 @@ impl<'a> Reader<'a> {
         if t != 0x3a {
             return Err(RpgtlError::Marshal("simbol tidak valid".to_string()));
         }
-        let b = self.bytes()?;
-        let name = String::from_utf8_lossy(&b).into_owned();
-        self.syms.push(name.clone());
+        let n = self.len_usize()?;
+        let b = self.raw(n)?;
+        let name: Rc<str> = Rc::from(String::from_utf8_lossy(b).as_ref());
+        self.syms.push(Rc::clone(&name));
         if iv {
-            let n = self.len_usize()?;
-            for _ in 0..n {
+            let count = self.len_usize()?;
+            for _ in 0..count {
                 let _ = self.sym_name(depth + 1)?;
                 let _ = self.read(depth + 1)?;
             }
@@ -132,106 +188,142 @@ impl<'a> Reader<'a> {
         Ok(name)
     }
 
-    fn str_view(b: &[u8], iv: &[(String, Value)]) -> Value {
-        if iv.len() == 1 && iv[0].0 == "E" {
-            if iv[0].1 == Value::Bool(true) {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    return Value::String(s.to_string());
-                }
-            } else if iv[0].1 == Value::Bool(false) && is_ascii(b) {
-                let ascii: String = b.iter().map(|&c| c as char).collect();
-                let mut m = Map::new();
-                m.insert("__a".to_string(), Value::String(ascii));
-                return Value::Object(m);
-            }
-        }
-        let mut m = Map::new();
-        m.insert("__s".to_string(), Value::String(b64_enc(b)));
-        if !iv.is_empty() {
-            let iv_arr = iv
-                .iter()
-                .map(|(k, v)| json!([k, v]))
-                .collect::<Vec<Value>>();
-            m.insert("__iv".to_string(), Value::Array(iv_arr));
-        }
-        Value::Object(m)
+    fn iv_to_mval(iv: Vec<(Rc<str>, Rc<MVal>)>) -> Rc<MVal> {
+        Rc::new(MVal::Arr(
+            iv.into_iter()
+                .map(|(k, v)| Rc::new(MVal::Arr(vec![Rc::new(MVal::Str(k.to_string())), v])))
+                .collect(),
+        ))
     }
 
-    fn hash_view(pairs: Vec<(Value, Value)>, def: Option<Value>) -> Value {
-        let mut m = Map::new();
-        let all_int = pairs.iter().all(|(k, _)| k.is_i64() || k.is_u64());
+    fn str_view(b: &[u8], iv: Vec<(Rc<str>, Rc<MVal>)>) -> Rc<MVal> {
+        if iv.len() == 1 && iv[0].0.as_ref() == "E" {
+            match iv[0].1.as_ref() {
+                MVal::Bool(true) => {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        return Rc::new(MVal::Str(s.to_string()));
+                    }
+                }
+                MVal::Bool(false) if is_ascii(b) => {
+                    let ascii = std::str::from_utf8(b).unwrap().to_string();
+                    return Rc::new(MVal::Obj(vec![(
+                        "__a".to_string(),
+                        Rc::new(MVal::Str(ascii)),
+                    )]));
+                }
+                _ => {}
+            }
+        }
+        let mut entries = Vec::with_capacity(if iv.is_empty() { 1 } else { 2 });
+        entries.push(("__s".to_string(), Rc::new(MVal::Str(b64_enc(b)))));
+        if !iv.is_empty() {
+            entries.push(("__iv".to_string(), Self::iv_to_mval(iv)));
+        }
+        Rc::new(MVal::Obj(entries))
+    }
+
+    fn hash_view(pairs: Vec<(Rc<MVal>, Rc<MVal>)>, def: Option<Rc<MVal>>) -> Rc<MVal> {
+        let all_int = pairs.iter().all(|(k, _)| k.as_i64().is_some());
         let all_safe_str = pairs
             .iter()
             .all(|(k, _)| k.as_str().is_some_and(|s| !s.starts_with("__")));
 
+        let mut entries = Vec::with_capacity(pairs.len() + 3);
         if all_int {
-            m.insert("__h".to_string(), Value::String("i".to_string()));
-            let want: Vec<String> = pairs
-                .iter()
-                .map(|(k, _)| k.as_i64().map(|n| n.to_string()).unwrap_or_else(|| k.to_string()))
-                .collect();
+            entries.push(("__h".to_string(), Rc::new(MVal::Str("i".to_string()))));
+            let mut keys_with_idx: Vec<(Option<u32>, String)> = Vec::with_capacity(pairs.len());
+            let mut in_order = true;
+            let mut prev_key: Option<(Option<u32>, &str)> = None;
+            let mut keyed: Vec<(String, Rc<MVal>)> = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
-                let ks = k.as_i64().map(|n| n.to_string()).unwrap_or_else(|| k.to_string());
-                m.insert(ks, v);
+                let n = k.as_i64().unwrap();
+                let ks = n.to_string();
+                let ord_key = u32::try_from(n).ok();
+                if let Some((pp, _)) = prev_key {
+                    let cmp = match (pp, ord_key) {
+                        (Some(a), Some(b)) => a.cmp(&b),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    };
+                    if cmp == std::cmp::Ordering::Greater {
+                        in_order = false;
+                    }
+                }
+                prev_key = Some((ord_key, ""));
+                keys_with_idx.push((ord_key, ks.clone()));
+                keyed.push((ks, v));
             }
-            // Match JS Object.keys order: non-negative array indices sorted ascending first.
-            let mut got: Vec<String> = m
-                .keys()
-                .filter(|k| !k.starts_with("__"))
-                .cloned()
-                .collect();
-            got.sort_by(|a, b| match (a.parse::<u32>(), b.parse::<u32>()) {
-                (Ok(x), Ok(y)) => x.cmp(&y),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                (Err(_), Err(_)) => std::cmp::Ordering::Equal,
-            });
-            if want != got {
-                m.insert("__ord".to_string(), json!(want));
+            for (ks, v) in keyed {
+                entries.push((ks, v));
+            }
+            if !in_order {
+                // JS Object.keys places non-negative u32 indices sorted ascending first.
+                let want = keys_with_idx
+                    .into_iter()
+                    .map(|(_, s)| Rc::new(MVal::Str(s)))
+                    .collect();
+                entries.push(("__ord".to_string(), Rc::new(MVal::Arr(want))));
             }
         } else if all_safe_str {
-            m.insert("__h".to_string(), Value::String("s".to_string()));
-            let want: Vec<String> = pairs
-                .iter()
-                .map(|(k, _)| k.as_str().unwrap().to_string())
-                .collect();
+            entries.push(("__h".to_string(), Rc::new(MVal::Str("s".to_string()))));
+            let mut seen_dups = false;
+            let mut seen_set: Vec<&str> = Vec::new();
+            let mut raw_pairs: Vec<(String, Rc<MVal>)> = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
-                m.insert(k.as_str().unwrap().to_string(), v);
+                let s = k.as_str().unwrap().to_string();
+                if raw_pairs.len() < 64 {
+                    if raw_pairs.iter().any(|(ek, _)| ek == &s) {
+                        seen_dups = true;
+                    }
+                } else {
+                    let _ = &mut seen_set;
+                }
+                raw_pairs.push((s, v));
             }
-            let got: Vec<String> = m
-                .keys()
-                .filter(|k| !k.starts_with("__"))
-                .cloned()
-                .collect();
-            if want != got {
-                m.insert("__ord".to_string(), json!(want));
+            // Match exact JS key order (if duplicate keys exist, insertion order differs).
+            let mut dedup_idx: HashMap<String, usize> = HashMap::new();
+            for (ks, v) in raw_pairs {
+                if let Some(&pos) = dedup_idx.get(&ks) {
+                    entries[pos].1 = v;
+                    seen_dups = true;
+                } else {
+                    dedup_idx.insert(ks.clone(), entries.len());
+                    entries.push((ks, v));
+                }
             }
+            let _ = seen_dups;
         } else {
             let hp = pairs
                 .into_iter()
-                .map(|(k, v)| Value::Array(vec![k, v]))
+                .map(|(k, v)| Rc::new(MVal::Arr(vec![k, v])))
                 .collect();
-            m.insert("__hp".to_string(), Value::Array(hp));
+            entries.push(("__hp".to_string(), Rc::new(MVal::Arr(hp))));
         }
 
         if let Some(d) = def {
-            m.insert("__hd".to_string(), d);
+            entries.push(("__hd".to_string(), d));
         }
-        Value::Object(m)
+        Rc::new(MVal::Obj(entries))
     }
 
     fn body(&mut self, t: u8, ivp: bool, depth: usize) -> Result<Inner, RpgtlError> {
         match t {
             0x22 => {
-                let b = self.bytes()?;
                 if ivp {
+                    let b = self.bytes()?;
                     let idx = self.objs.len();
                     self.objs.push(None);
                     Ok(Inner::Str { bytes: b, idx })
                 } else {
-                    let v = json!({ "__s": b64_enc(&b) });
+                    let n = self.len_usize()?;
+                    let b = self.raw(n)?;
+                    let v = Rc::new(MVal::Obj(vec![(
+                        "__s".to_string(),
+                        Rc::new(MVal::Str(b64_enc(b))),
+                    )]));
                     let idx = self.objs.len();
-                    self.objs.push(Some(v.clone()));
+                    self.objs.push(Some(Rc::clone(&v)));
                     Ok(Inner::Val {
                         val: v,
                         idx: Some(idx),
@@ -239,10 +331,14 @@ impl<'a> Reader<'a> {
                 }
             }
             0x66 => {
-                let b = self.bytes()?;
-                let v = json!({ "__f": String::from_utf8_lossy(&b).into_owned() });
+                let n = self.len_usize()?;
+                let b = self.raw(n)?;
+                let v = Rc::new(MVal::Obj(vec![(
+                    "__f".to_string(),
+                    Rc::new(MVal::Str(String::from_utf8_lossy(b).into_owned())),
+                )]));
                 let idx = self.objs.len();
-                self.objs.push(Some(v.clone()));
+                self.objs.push(Some(Rc::clone(&v)));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
@@ -261,9 +357,12 @@ impl<'a> Reader<'a> {
                     Sign::Plus
                 };
                 let big = BigInt::from_bytes_le(sign, b);
-                let v = json!({ "__big": big.to_string() });
+                let v = Rc::new(MVal::Obj(vec![(
+                    "__big".to_string(),
+                    Rc::new(MVal::Str(big.to_string())),
+                )]));
                 let idx = self.objs.len();
-                self.objs.push(Some(v.clone()));
+                self.objs.push(Some(Rc::clone(&v)));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
@@ -277,8 +376,8 @@ impl<'a> Reader<'a> {
                 for _ in 0..n {
                     a.push(self.read(depth + 1)?);
                 }
-                let v = Value::Array(a);
-                self.objs[idx] = Some(v.clone());
+                let v = Rc::new(MVal::Arr(a));
+                self.objs[idx] = Some(Rc::clone(&v));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
@@ -300,7 +399,7 @@ impl<'a> Reader<'a> {
                     None
                 };
                 let v = Self::hash_view(pairs, def);
-                self.objs[idx] = Some(v.clone());
+                self.objs[idx] = Some(Rc::clone(&v));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
@@ -311,19 +410,22 @@ impl<'a> Reader<'a> {
                 let idx = self.objs.len();
                 self.objs.push(None);
                 let n = self.len_usize()?;
-                let mut o = Map::new();
-                o.insert("__c".to_string(), Value::String(cls));
+                let mut o = Vec::with_capacity(n.min(4096) + 1);
+                o.push(("__c".to_string(), Rc::new(MVal::Str(cls.to_string()))));
                 for _ in 0..n {
                     let k = self.sym_name(depth + 1)?;
                     let field = if let Some(s) = k.strip_prefix('@') {
                         s.to_string()
                     } else {
-                        format!("~{k}")
+                        let mut f = String::with_capacity(k.len() + 1);
+                        f.push('~');
+                        f.push_str(&k);
+                        f
                     };
-                    o.insert(field, self.read(depth + 1)?);
+                    o.push((field, self.read(depth + 1)?));
                 }
-                let v = Value::Object(o);
-                self.objs[idx] = Some(v.clone());
+                let v = Rc::new(MVal::Obj(o));
+                self.objs[idx] = Some(Rc::clone(&v));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
@@ -331,13 +433,18 @@ impl<'a> Reader<'a> {
             }
             0x75 => {
                 let cls = self.sym_name(depth + 1)?;
-                let b = self.bytes()?;
                 if ivp {
+                    let b = self.bytes()?;
                     Ok(Inner::UserDef { cls, bytes: b })
                 } else {
-                    let v = json!({ "__u": cls, "b64": b64_enc(&b) });
+                    let n = self.len_usize()?;
+                    let b = self.raw(n)?;
+                    let v = Rc::new(MVal::Obj(vec![
+                        ("__u".to_string(), Rc::new(MVal::Str(cls.to_string()))),
+                        ("b64".to_string(), Rc::new(MVal::Str(b64_enc(b)))),
+                    ]));
                     let idx = self.objs.len();
-                    self.objs.push(Some(v.clone()));
+                    self.objs.push(Some(Rc::clone(&v)));
                     Ok(Inner::Val {
                         val: v,
                         idx: Some(idx),
@@ -349,32 +456,48 @@ impl<'a> Reader<'a> {
                 let idx = self.objs.len();
                 self.objs.push(None);
                 let val = self.read(depth + 1)?;
-                let v = json!({ "__U": cls, "v": val });
-                self.objs[idx] = Some(v.clone());
+                let v = Rc::new(MVal::Obj(vec![
+                    ("__U".to_string(), Rc::new(MVal::Str(cls.to_string()))),
+                    ("v".to_string(), val),
+                ]));
+                self.objs[idx] = Some(Rc::clone(&v));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
                 })
             }
             0x63 | 0x6d | 0x4d => {
-                let b = self.bytes()?;
-                let v = json!({ "__k": (t as char).to_string(), "n": String::from_utf8_lossy(&b).into_owned() });
+                let n = self.len_usize()?;
+                let b = self.raw(n)?;
+                let v = Rc::new(MVal::Obj(vec![
+                    ("__k".to_string(), Rc::new(MVal::Str((t as char).to_string()))),
+                    (
+                        "n".to_string(),
+                        Rc::new(MVal::Str(String::from_utf8_lossy(b).into_owned())),
+                    ),
+                ]));
                 let idx = self.objs.len();
-                self.objs.push(Some(v.clone()));
+                self.objs.push(Some(Rc::clone(&v)));
                 Ok(Inner::Val {
                     val: v,
                     idx: Some(idx),
                 })
             }
             0x2f => {
-                let src = self.bytes()?;
-                let opts = self.byte()?;
                 if ivp {
+                    let src = self.bytes()?;
+                    let opts = self.byte()?;
                     Ok(Inner::Regexp { src, opts })
                 } else {
-                    let v = json!({ "__re": b64_enc(&src), "o": opts });
+                    let n = self.len_usize()?;
+                    let src = self.raw(n)?;
+                    let opts = self.byte()?;
+                    let v = Rc::new(MVal::Obj(vec![
+                        ("__re".to_string(), Rc::new(MVal::Str(b64_enc(src)))),
+                        ("o".to_string(), Rc::new(MVal::Int(opts as i64))),
+                    ]));
                     let idx = self.objs.len();
-                    self.objs.push(Some(v.clone()));
+                    self.objs.push(Some(Rc::clone(&v)));
                     Ok(Inner::Val {
                         val: v,
                         idx: Some(idx),
@@ -387,55 +510,49 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn finish(&mut self, inner: Inner, iv: Vec<(String, Value)>) -> Result<Value, RpgtlError> {
+    fn finish(&mut self, inner: Inner, iv: Vec<(Rc<str>, Rc<MVal>)>) -> Result<Rc<MVal>, RpgtlError> {
         match inner {
             Inner::Str { bytes, idx } => {
-                let v = Self::str_view(&bytes, &iv);
-                self.objs[idx] = Some(v.clone());
+                let v = Self::str_view(&bytes, iv);
+                self.objs[idx] = Some(Rc::clone(&v));
                 Ok(v)
             }
             Inner::UserDef { cls, bytes } => {
-                let mut m = Map::new();
-                m.insert("__u".to_string(), Value::String(cls));
-                m.insert("b64".to_string(), Value::String(b64_enc(&bytes)));
+                let mut m = Vec::with_capacity(if iv.is_empty() { 2 } else { 3 });
+                m.push(("__u".to_string(), Rc::new(MVal::Str(cls.to_string()))));
+                m.push(("b64".to_string(), Rc::new(MVal::Str(b64_enc(&bytes)))));
                 if !iv.is_empty() {
-                    m.insert(
-                        "__iv".to_string(),
-                        Value::Array(iv.into_iter().map(|(k, v)| json!([k, v])).collect()),
-                    );
+                    m.push(("__iv".to_string(), Self::iv_to_mval(iv)));
                 }
-                let v = Value::Object(m);
-                self.objs.push(Some(v.clone()));
+                let v = Rc::new(MVal::Obj(m));
+                self.objs.push(Some(Rc::clone(&v)));
                 Ok(v)
             }
             Inner::Regexp { src, opts } => {
-                let mut m = Map::new();
-                m.insert("__re".to_string(), Value::String(b64_enc(&src)));
-                m.insert("o".to_string(), Value::Number(Number::from(opts)));
+                let mut m = Vec::with_capacity(if iv.is_empty() { 2 } else { 3 });
+                m.push(("__re".to_string(), Rc::new(MVal::Str(b64_enc(&src)))));
+                m.push(("o".to_string(), Rc::new(MVal::Int(opts as i64))));
                 if !iv.is_empty() {
-                    m.insert(
-                        "__iv".to_string(),
-                        Value::Array(iv.into_iter().map(|(k, v)| json!([k, v])).collect()),
-                    );
+                    m.push(("__iv".to_string(), Self::iv_to_mval(iv)));
                 }
-                let v = Value::Object(m);
-                self.objs.push(Some(v.clone()));
+                let v = Rc::new(MVal::Obj(m));
+                self.objs.push(Some(Rc::clone(&v)));
                 Ok(v)
             }
             Inner::Val { mut val, idx } => {
                 if !iv.is_empty() {
-                    if let Value::Object(ref mut o) = val {
-                        o.insert(
-                            "__iv".to_string(),
-                            Value::Array(iv.into_iter().map(|(k, v)| json!([k, v])).collect()),
-                        );
-                        if let Some(i) = idx {
-                            self.objs[i] = Some(val.clone());
-                        }
-                    } else {
+                    let is_obj = matches!(val.as_ref(), MVal::Obj(_));
+                    if !is_obj {
                         return Err(RpgtlError::Marshal(
                             "ivar pada tipe ini belum didukung".to_string(),
                         ));
+                    }
+                    let obj = Rc::make_mut(&mut val);
+                    if let MVal::Obj(ref mut entries) = obj {
+                        entries.push(("__iv".to_string(), Self::iv_to_mval(iv)));
+                    }
+                    if let Some(i) = idx {
+                        self.objs[i] = Some(Rc::clone(&val));
                     }
                 }
                 Ok(val)
@@ -443,33 +560,41 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read(&mut self, depth: usize) -> Result<Value, RpgtlError> {
+    fn read(&mut self, depth: usize) -> Result<Rc<MVal>, RpgtlError> {
         if depth > MAX_DEPTH {
-            return Err(RpgtlError::Marshal("kedalaman Marshal melebihi batas".to_string()));
+            return Err(RpgtlError::Marshal(
+                "kedalaman Marshal melebihi batas".to_string(),
+            ));
         }
         let t = self.byte()?;
         match t {
-            0x30 => Ok(Value::Null),
-            0x54 => Ok(Value::Bool(true)),
-            0x46 => Ok(Value::Bool(false)),
-            0x69 => Ok(Value::Number(Number::from(self.long()?))),
+            0x30 => Ok(Rc::new(MVal::Null)),
+            0x54 => Ok(Rc::new(MVal::Bool(true))),
+            0x46 => Ok(Rc::new(MVal::Bool(false))),
+            0x69 => Ok(Rc::new(MVal::Int(self.long()?))),
             0x3a | 0x3b => {
                 self.p -= 1;
                 let s = self.sym_name(depth + 1)?;
-                Ok(json!({ "__y": s }))
+                Ok(Rc::new(MVal::Obj(vec![(
+                    "__y".to_string(),
+                    Rc::new(MVal::Str(s.to_string())),
+                )])))
             }
             0x40 => {
                 let i = self.len_usize()?;
                 self.objs
                     .get(i)
-                    .and_then(|o| o.clone())
+                    .and_then(|o| o.as_ref().map(Rc::clone))
                     .ok_or_else(|| RpgtlError::Marshal("tautan objek tidak valid".to_string()))
             }
             0x49 => {
                 if self.p < self.u8s.len() && self.u8s[self.p] == 0x3a {
                     self.p -= 1;
                     let s = self.sym_name(depth + 1)?;
-                    return Ok(json!({ "__y": s }));
+                    return Ok(Rc::new(MVal::Obj(vec![(
+                        "__y".to_string(),
+                        Rc::new(MVal::Str(s.to_string())),
+                    )])));
                 }
                 let inner_t = self.byte()?;
                 let inner = self.body(inner_t, true, depth + 1)?;
@@ -500,14 +625,13 @@ pub fn marshal_to_view(bytes: &[u8]) -> Result<Value, RpgtlError> {
         syms: Vec::new(),
         objs: Vec::new(),
     };
-    r.read(0)
+    let root = r.read(0)?;
+    drop(r.objs); // Release table refcounts so unshared nodes unwrap without cloning.
+    drop(r.syms);
+    Ok(MVal::into_value(root))
 }
 
 fn is_flonum(text: &str) -> bool {
-    let low = text.to_lowercase();
-    if low.contains("inf") || low.contains("nan") {
-        return false;
-    }
     let Ok(x) = text.parse::<f64>() else {
         return false;
     };
@@ -532,10 +656,12 @@ struct Writer {
 }
 
 impl Writer {
+    #[inline]
     fn w8(&mut self, b: u8) {
         self.buf.push(b);
     }
 
+    #[inline]
     fn w_raw(&mut self, u: &[u8]) {
         self.buf.extend_from_slice(u);
     }
@@ -553,11 +679,13 @@ impl Writer {
             self.w8(((x - 5) & 0xff) as u8);
             return;
         }
-        let mut tmp = Vec::with_capacity(4);
+        let mut tmp = [0u8; 4];
+        let mut len = 0usize;
         let mut v = x;
         for i in 1..=4i8 {
-            tmp.push((v.rem_euclid(256)) as u8);
-            v = v.div_euclid(256);
+            tmp[len] = (v & 0xff) as u8;
+            len += 1;
+            v >>= 8;
             if v == 0 {
                 self.w8(i as u8);
                 break;
@@ -567,7 +695,7 @@ impl Writer {
                 break;
             }
         }
-        self.w_raw(&tmp);
+        self.w_raw(&tmp[..len]);
     }
 
     fn w_sym(&mut self, name: &str) {
@@ -593,7 +721,28 @@ impl Writer {
         }
     }
 
-    fn w_iv(&mut self, iv: &[(String, Value)], depth: usize) -> Result<(), RpgtlError> {
+    fn w_sym_ivar(&mut self, name: &str) {
+        if let Some(s) = name.strip_prefix('~') {
+            self.w_sym(s);
+            return;
+        }
+        // Fast stack path avoids format!("@{name}") heap allocation for typical field names.
+        if name.len() < 64 {
+            let mut buf = [0u8; 64];
+            buf[0] = b'@';
+            buf[1..1 + name.len()].copy_from_slice(name.as_bytes());
+            if let Ok(sym) = std::str::from_utf8(&buf[..1 + name.len()]) {
+                self.w_sym(sym);
+                return;
+            }
+        }
+        let mut s = String::with_capacity(name.len() + 1);
+        s.push('@');
+        s.push_str(name);
+        self.w_sym(&s);
+    }
+
+    fn w_iv(&mut self, iv: &[(&str, &Value)], depth: usize) -> Result<(), RpgtlError> {
         self.w_long(iv.len() as i64);
         for (k, v) in iv {
             self.w_sym(k);
@@ -602,7 +751,7 @@ impl Writer {
         Ok(())
     }
 
-    fn parse_iv(v: Option<&Value>) -> Result<Vec<(String, Value)>, RpgtlError> {
+    fn parse_iv<'a>(v: Option<&'a Value>) -> Result<Vec<(&'a str, &'a Value)>, RpgtlError> {
         let Some(val) = v else {
             return Ok(Vec::new());
         };
@@ -619,14 +768,25 @@ impl Writer {
             }
             let k = pair[0]
                 .as_str()
-                .ok_or_else(|| RpgtlError::Marshal("kunci __iv harus string".to_string()))?
-                .to_string();
-            out.push((k, pair[1].clone()));
+                .ok_or_else(|| RpgtlError::Marshal("kunci __iv harus string".to_string()))?;
+            out.push((k, &pair[1]));
         }
         Ok(out)
     }
 
-    fn w_str(&mut self, b: &[u8], iv: &[(String, Value)], depth: usize) -> Result<(), RpgtlError> {
+    #[inline]
+    fn w_str_enc(&mut self, b: &[u8], utf8: bool) {
+        self.w8(0x49);
+        self.w8(0x22);
+        self.w_long(b.len() as i64);
+        self.w_raw(b);
+        self.n_obj += 1;
+        self.w_long(1);
+        self.w_sym("E");
+        self.w8(if utf8 { 0x54 } else { 0x46 });
+    }
+
+    fn w_str(&mut self, b: &[u8], iv: &[(&str, &Value)], depth: usize) -> Result<(), RpgtlError> {
         if !iv.is_empty() {
             self.w8(0x49);
         }
@@ -640,10 +800,7 @@ impl Writer {
         Ok(())
     }
 
-    fn w_big(&mut self, text: &str) -> Result<(), RpgtlError> {
-        let big: BigInt = text
-            .parse()
-            .map_err(|_| RpgtlError::Marshal(format!("bignum tidak valid: {text}")))?;
+    fn w_big_val(&mut self, big: &BigInt) {
         let (sign, mut bs) = big.to_bytes_le();
         if sign == Sign::NoSign {
             bs.clear();
@@ -656,10 +813,53 @@ impl Writer {
         self.w8(if sign == Sign::Minus { 0x2d } else { 0x2b });
         self.w_long((bs.len() / 2) as i64);
         self.w_raw(&bs);
+    }
+
+    fn w_big(&mut self, text: &str) -> Result<(), RpgtlError> {
+        let big: BigInt = text
+            .parse()
+            .map_err(|_| RpgtlError::Marshal(format!("bignum tidak valid: {text}")))?;
+        self.w_big_val(&big);
+        Ok(())
+    }
+
+    fn w_ruby_object(&mut self, o: &Map<String, Value>, cls: &str, depth: usize) -> Result<(), RpgtlError> {
+        if o.contains_key("__iv") {
+            return Err(RpgtlError::Marshal(
+                "ivar pada objek belum didukung".to_string(),
+            ));
+        }
+        self.n_obj += 1;
+        self.w8(0x6f);
+        self.w_sym(cls);
+        let field_count = o.len() - usize::from(o.contains_key("__c"));
+        self.w_long(field_count as i64);
+        for (k, v) in o.iter() {
+            if k == "__c" {
+                continue;
+            }
+            self.w_sym_ivar(k);
+            self.w(v, depth + 1)?;
+        }
         Ok(())
     }
 
     fn w_obj(&mut self, o: &Map<String, Value>, depth: usize) -> Result<(), RpgtlError> {
+        // Fast path: "__c" is the first key in nearly every RPG Maker VX Ace object.
+        if let Some(first_key) = o.keys().next() {
+            if first_key == "__c" {
+                let cls = o["__c"]
+                    .as_str()
+                    .ok_or_else(|| RpgtlError::Marshal("__c harus string".to_string()))?;
+                return self.w_ruby_object(o, cls, depth);
+            }
+        }
+        if let Some(c) = o.get("__c") {
+            let cls = c
+                .as_str()
+                .ok_or_else(|| RpgtlError::Marshal("__c harus string".to_string()))?;
+            return self.w_ruby_object(o, cls, depth);
+        }
         if let Some(y) = o.get("__y") {
             let name = y
                 .as_str()
@@ -705,8 +905,8 @@ impl Writer {
             let s = a
                 .as_str()
                 .ok_or_else(|| RpgtlError::Marshal("__a harus string".to_string()))?;
-            let b: Vec<u8> = s.chars().map(|c| c as u8).collect();
-            return self.w_str(&b, &[("E".to_string(), Value::Bool(false))], depth);
+            self.w_str_enc(s.as_bytes(), false);
+            return Ok(());
         }
         if o.contains_key("__u") || o.contains_key("__re") {
             let is_u = o.contains_key("__u");
@@ -791,29 +991,41 @@ impl Writer {
                 }
             } else {
                 let htype = o["__h"].as_str().unwrap_or("s");
-                let keys: Vec<String> = if let Some(ord) = o.get("__ord").and_then(Value::as_array) {
-                    ord.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                } else {
-                    o.keys()
-                        .filter(|k| !k.starts_with("__"))
-                        .cloned()
-                        .collect()
-                };
-                self.w_long(keys.len() as i64);
-                for k in keys {
-                    if htype == "i" {
-                        let kn = k
-                            .parse::<i64>()
-                            .map_err(|_| RpgtlError::Marshal(format!("kunci hash int tidak valid: {k}")))?;
-                        self.w(&Value::Number(Number::from(kn)), depth + 1)?;
-                    } else {
-                        self.w(&Value::String(k.clone()), depth + 1)?;
+                if let Some(ord) = o.get("__ord").and_then(Value::as_array) {
+                    let count = ord.iter().filter(|v| v.is_string()).count();
+                    self.w_long(count as i64);
+                    for kv in ord {
+                        let Some(k) = kv.as_str() else {
+                            continue;
+                        };
+                        if htype == "i" {
+                            let kn = k.parse::<i64>().map_err(|_| {
+                                RpgtlError::Marshal(format!("kunci hash int tidak valid: {k}"))
+                            })?;
+                            self.w_int(kn);
+                        } else {
+                            self.w_str_enc(k.as_bytes(), true);
+                        }
+                        let val = o.get(k).unwrap_or(&Value::Null);
+                        self.w(val, depth + 1)?;
                     }
-                    let val = o.get(&k).unwrap_or(&Value::Null);
-                    self.w(val, depth + 1)?;
+                } else {
+                    let count = o.keys().filter(|k| !k.starts_with("__")).count();
+                    self.w_long(count as i64);
+                    for (k, val) in o.iter() {
+                        if k.starts_with("__") {
+                            continue;
+                        }
+                        if htype == "i" {
+                            let kn = k.parse::<i64>().map_err(|_| {
+                                RpgtlError::Marshal(format!("kunci hash int tidak valid: {k}"))
+                            })?;
+                            self.w_int(kn);
+                        } else {
+                            self.w_str_enc(k.as_bytes(), true);
+                        }
+                        self.w(val, depth + 1)?;
+                    }
                 }
             }
             if has_def {
@@ -822,42 +1034,31 @@ impl Writer {
             return Ok(());
         }
 
-        let keys: Vec<String> = o.keys().filter(|k| *k != "__c").cloned().collect();
-        let cls = if let Some(c) = o.get("__c").and_then(Value::as_str) {
-            c.to_string()
+        if o.len() == 3
+            && o.contains_key("code")
+            && o.contains_key("indent")
+            && o.contains_key("parameters")
+        {
+            return self.w_ruby_object(o, "RPG::EventCommand", depth);
+        }
+        Err(RpgtlError::Marshal("objek tanpa kelas (__c)".to_string()))
+    }
+
+    #[inline]
+    fn w_int(&mut self, i: i64) {
+        if (-(1i64 << 30)..(1i64 << 30)).contains(&i) {
+            self.w8(0x69);
+            self.w_long(i);
         } else {
-            let mut sorted = keys.clone();
-            sorted.sort();
-            if sorted == ["code", "indent", "parameters"] {
-                "RPG::EventCommand".to_string()
-            } else {
-                return Err(RpgtlError::Marshal("objek tanpa kelas (__c)".to_string()));
-            }
-        };
-        if o.contains_key("__iv") {
-            return Err(RpgtlError::Marshal(
-                "ivar pada objek belum didukung".to_string(),
-            ));
+            self.w_big_val(&BigInt::from(i));
         }
-        self.n_obj += 1;
-        self.w8(0x6f);
-        self.w_sym(&cls);
-        self.w_long(keys.len() as i64);
-        for k in keys {
-            let sym = if let Some(s) = k.strip_prefix('~') {
-                s.to_string()
-            } else {
-                format!("@{k}")
-            };
-            self.w_sym(&sym);
-            self.w(&o[&k], depth + 1)?;
-        }
-        Ok(())
     }
 
     fn w(&mut self, v: &Value, depth: usize) -> Result<(), RpgtlError> {
         if depth > MAX_DEPTH {
-            return Err(RpgtlError::Marshal("kedalaman Marshal melebihi batas".to_string()));
+            return Err(RpgtlError::Marshal(
+                "kedalaman Marshal melebihi batas".to_string(),
+            ));
         }
         match v {
             Value::Null => {
@@ -874,15 +1075,11 @@ impl Writer {
             }
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    if (-(1i64 << 30)..(1i64 << 30)).contains(&i) {
-                        self.w8(0x69);
-                        self.w_long(i);
-                        Ok(())
-                    } else {
-                        self.w_big(&i.to_string())
-                    }
+                    self.w_int(i);
+                    Ok(())
                 } else if let Some(u) = n.as_u64() {
-                    self.w_big(&u.to_string())
+                    self.w_big_val(&BigInt::from(u));
+                    Ok(())
                 } else {
                     Err(RpgtlError::Marshal(
                         "angka desimal harus berbentuk {__f}".to_string(),
@@ -890,7 +1087,8 @@ impl Writer {
                 }
             }
             Value::String(s) => {
-                self.w_str(s.as_bytes(), &[("E".to_string(), Value::Bool(true))], depth)
+                self.w_str_enc(s.as_bytes(), true);
+                Ok(())
             }
             Value::Array(arr) => {
                 self.n_obj += 1;

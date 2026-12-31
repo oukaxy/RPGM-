@@ -1,13 +1,8 @@
 package id.rpgtl.app.ui.navigation
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.RateReview
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -19,7 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -30,6 +25,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import id.rpgtl.app.R
 import id.rpgtl.app.ui.ekspor.EksporScreen
 import id.rpgtl.app.ui.pengaturan.PengaturanScreen
 import id.rpgtl.app.ui.proyek.ProyekScreen
@@ -41,16 +37,18 @@ import id.rpgtl.app.ui.translate.TranslateScreen
 private data class NavTab(
     val route: String,
     val label: String,
-    val icon: ImageVector,
+    @DrawableRes val iconRes: Int,
 )
 
 private val MAIN_TABS = listOf(
-    NavTab("proyek", "Proyek", Icons.Filled.Folder),
-    NavTab("translate", "Translate", Icons.Filled.Translate),
-    NavTab("review", "Review", Icons.Filled.RateReview),
-    NavTab("ekspor", "Ekspor", Icons.Filled.Download),
-    NavTab("pengaturan", "Setelan", Icons.Filled.Settings),
+    NavTab("proyek", "Proyek", R.drawable.ic_folder),
+    NavTab("translate", "Translate", R.drawable.ic_translate),
+    NavTab("review", "Review", R.drawable.ic_rate_review),
+    NavTab("ekspor", "Ekspor", R.drawable.ic_download),
+    NavTab("pengaturan", "Setelan", R.drawable.ic_settings),
 )
+
+private val MAIN_TAB_ROUTES = MAIN_TABS.map { it.route }.toSet()
 
 @Composable
 fun RpgtlNavHost(
@@ -59,9 +57,10 @@ fun RpgtlNavHost(
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
-    val showBottomBar = currentRoute in MAIN_TABS.map { it.route }
+    val showBottomBar = currentRoute in MAIN_TAB_ROUTES
 
     // Shared ReviewViewModel preserves filters, page, and list position when returning from Focus Review.
+    // Data loads lazily when ReviewScreen is first entered.
     val reviewVm: ReviewViewModel = viewModel()
 
     Scaffold(
@@ -87,7 +86,7 @@ fun RpgtlNavHost(
                                         restoreState = true
                                     }
                                 },
-                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                icon = { Icon(painter = painterResource(tab.iconRes), contentDescription = tab.label) },
                                 label = {
                                     Text(
                                         text = tab.label,

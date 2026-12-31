@@ -11,20 +11,23 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
-use crate::config::{ui_msg, eff_cfg, GlobalConfig, ProjectConfig, PAGE_SIZE};
+use crate::config::{eff_cfg_cow, ui_msg, GlobalConfig, ProjectConfig, PAGE_SIZE};
 use crate::error::RpgtlError;
 use crate::extract::{
     extract_file_with_stats, normalize_data_path, scan_gaps, scan_scripts, ExtractOptions,
     GapGroup, ScriptsDiag,
 };
-use crate::glossary::{parse_glossary, similarity, terms_for};
+use crate::glossary::{parse_glossary, BigramProfile, GlossaryMatcher};
 use crate::marshal::marshal_to_view;
-use crate::plugins::{detect_message_plugins, norm_plugins_path, parse_allow, parse_plugins_js, PluginAllow};
+use crate::plugins::{
+    detect_message_plugins, norm_plugins_path, parse_allow, parse_plugins_js, PluginAllow,
+};
 use crate::rgss3a::{parse_rgss3a, read_rgss3a_entry};
 use crate::text::{
-    code_diff, cut_risk, has_long_line, key_only, len_off, mask_regex, mask_text, num_diff,
-    TextMeasurer,
+    code_diff, cut_risk, has_long_line, key_only, len_off, mask_regex, mask_text,
+    may_have_mask_token, num_diff, CachedTextMeasurer, TextMeasurer,
 };
 use crate::vocab::{english_left, foreign_words, garbled, left_untranslated, stray, LangSkipStats};
 use crate::zip_io::{sanitize_zip_path, ZipStreamReader};
@@ -113,24 +116,70 @@ pub struct EntryRecord {
     pub payload_json: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParsedPayload {
+    #[serde(default = "default_payload_path")]
+    pub path: String,
+    #[serde(default = "default_payload_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub meta: Value,
+    #[serde(default = "default_payload_source")]
+    pub source: String,
+}
+
+fn default_payload_path() -> String {
+    "[]".to_string()
+}
+fn default_payload_kind() -> String {
+    "field".to_string()
+}
+fn default_payload_source() -> String {
+    "ja".to_string()
+}
+
+impl Default for ParsedPayload {
+    fn default() -> Self {
+        Self {
+            path: default_payload_path(),
+            kind: default_payload_kind(),
+            meta: Value::Object(serde_json::Map::new()),
+            source: default_payload_source(),
+        }
+    }
+}
+
+impl ParsedPayload {
+    #[inline]
+    pub fn has_face(&self) -> bool {
+        self.meta
+            .get("face")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
 impl EntryRecord {
+    pub fn parsed_payload(&self) -> ParsedPayload {
+        serde_json::from_str(&self.payload_json).unwrap_or_default()
+    }
     pub fn payload(&self) -> Value {
         serde_json::from_str(&self.payload_json).unwrap_or_else(|_| json!({}))
     }
     pub fn path(&self) -> String {
-        self.payload().get("path").and_then(Value::as_str).unwrap_or("[]").to_string()
+        self.parsed_payload().path
     }
     pub fn kind(&self) -> String {
-        self.payload().get("kind").and_then(Value::as_str).unwrap_or("field").to_string()
+        self.parsed_payload().kind
     }
     pub fn meta(&self) -> Value {
-        self.payload().get("meta").cloned().unwrap_or_else(|| json!({}))
+        self.parsed_payload().meta
     }
     pub fn has_face(&self) -> bool {
-        self.meta().get("face").and_then(Value::as_bool).unwrap_or(false)
+        self.parsed_payload().has_face()
     }
     pub fn source(&self) -> String {
-        self.payload().get("source").and_then(Value::as_str).unwrap_or("ja").to_string()
+        self.parsed_payload().source
     }
 }
 
@@ -285,6 +334,7 @@ impl Storage {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA journal_size_limit = 67108864;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
@@ -316,8 +366,11 @@ impl Storage {
              CREATE INDEX IF NOT EXISTS idx_entries_proj_file ON entries(project_id, file);
              CREATE INDEX IF NOT EXISTS idx_entries_proj_status ON entries(project_id, status);
              CREATE INDEX IF NOT EXISTS idx_entries_proj_cat ON entries(project_id, category);
+             CREATE INDEX IF NOT EXISTS idx_entries_proj_status_cat ON entries(project_id, status, category);
              CREATE INDEX IF NOT EXISTS idx_entries_proj_orig_sp ON entries(project_id, original, speaker);
-             CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(hash);
+             CREATE INDEX IF NOT EXISTS idx_entries_proj_unchecked ON entries(project_id) WHERE status IN ('done','edited') AND reviewed = 0;
+             CREATE INDEX IF NOT EXISTS idx_entries_proj_check_later ON entries(project_id) WHERE check_later = 1;
+             DROP INDEX IF EXISTS idx_entries_hash;
              CREATE TABLE IF NOT EXISTS orig_files (
                  project_id TEXT NOT NULL,
                  path TEXT NOT NULL,
@@ -415,16 +468,28 @@ impl Storage {
 
     pub fn set_project_target(&self, project_id: &str, tgt: &str) -> Result<(), RpgtlError> {
         if tgt != "id" && tgt != "en" {
-            return Err(RpgtlError::InvalidInput("Bahasa target harus 'id' atau 'en'".to_string()));
+            return Err(RpgtlError::InvalidInput(
+                "Bahasa target harus 'id' atau 'en'".to_string(),
+            ));
         }
-        let mut meta = self.get_project(project_id)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let raw: String = tx
+            .query_row(
+                "SELECT meta_json FROM projects WHERE id=?1",
+                params![project_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {project_id}")))?;
+        let mut meta: ProjectMeta = serde_json::from_str(&raw)?;
         meta.tgt = tgt.to_string();
         meta.updated_at = now_ms();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        tx.execute(
             "UPDATE projects SET meta_json=?1, updated_at=?2 WHERE id=?3",
             params![serde_json::to_string(&meta)?, meta.updated_at, project_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -509,7 +574,7 @@ impl Storage {
             allow,
             pcfg,
             engine_hint: None,
-            sys_json: None,
+            sys_is_mz: false,
             plugins_raw: None,
             plugins_path: None,
             scripts_diag: None,
@@ -523,6 +588,8 @@ impl Storage {
             files_count: 0,
             total_entries: 0,
             initialized: false,
+            pending_orig: Vec::new(),
+            pending_entries: Vec::new(),
         }
     }
 
@@ -620,17 +687,46 @@ impl Storage {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 AND id=?2",
-        )?;
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(e) = stmt.query_row(params![project_id, id], row_to_entry).optional()? {
-                out.push(e);
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE project_id=? AND id IN ({placeholders})"
+            );
+            let mut args = Vec::with_capacity(chunk.len() + 1);
+            args.push(SqlValue::Text(project_id.to_string()));
+            for &id in chunk {
+                args.push(SqlValue::Integer(id));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args.iter()), row_to_entry)?;
+            for r in rows {
+                out.push(r?);
             }
         }
         Ok(out)
+    }
+
+    pub fn orig_file_paths_for_project(&self, project_id: &str) -> Result<Vec<String>, RpgtlError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT path FROM orig_files WHERE project_id=?1 ORDER BY path ASC")?;
+        let rows = stmt.query_map(params![project_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn orig_file_text(&self, project_id: &str, path: &str) -> Result<String, RpgtlError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT text FROM orig_files WHERE project_id=?1 AND path=?2",
+            params![project_id, path],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn orig_files_for_project(&self, project_id: &str) -> Result<Vec<(String, String)>, RpgtlError> {
@@ -683,35 +779,36 @@ impl Storage {
 
     fn entry_matches(
         e: &EntryRecord,
+        pp: Option<&ParsedPayload>,
         filter: &EntryFilter,
         matcher: Option<&SearchMatcher>,
         tgt: &str,
         ecfg: &ProjectConfig,
         measurer: Option<&dyn TextMeasurer>,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         if let Some(st) = filter.status.as_deref() {
             match st {
                 "all" | "" => {}
                 "unchecked" => {
                     if !((e.status == "done" || e.status == "edited") && !e.reviewed) {
-                        return false;
+                        return (false, None);
                     }
                 }
                 "check_later" => {
                     if !e.check_later {
-                        return false;
+                        return (false, None);
                     }
                 }
                 other => {
                     if e.status != other {
-                        return false;
+                        return (false, None);
                     }
                 }
             }
         }
         if let Some(cat) = filter.category.as_deref() {
             if !cat.is_empty() && cat != "all" && e.category != cat {
-                return false;
+                return (false, None);
             }
         }
         if let Some(m) = matcher {
@@ -730,33 +827,70 @@ impl Storage {
                 }
             };
             if !hit {
-                return false;
+                return (false, None);
             }
         }
         match filter.issue {
-            ReviewIssueFilter::All => true,
-            ReviewIssueFilter::CodeDiff => code_diff(&e.original, &e.translation, &e.status),
-            ReviewIssueFilter::CutRisk => cut_risk(
-                &e.kind(),
-                &e.category,
-                &e.path(),
-                e.has_face(),
-                &e.original,
-                &e.translation,
-                &e.status,
-                ecfg,
-                measurer,
-            )
-            .is_some(),
-            ReviewIssueFilter::LongLine => !e.translation.is_empty() && has_long_line(&e.translation),
-            ReviewIssueFilter::Foreign => !e.translation.is_empty() && !foreign_words(&e.translation, &e.original).is_empty(),
-            ReviewIssueFilter::Stray => !e.translation.is_empty() && stray(&e.translation),
-            ReviewIssueFilter::EnglishLeft => !e.translation.is_empty() && !english_left(&e.translation, tgt, &e.original).is_empty(),
-            ReviewIssueFilter::LeftUntranslated => left_untranslated(&e.original, &e.translation, tgt),
+            ReviewIssueFilter::All => (true, None),
+            ReviewIssueFilter::CodeDiff => (code_diff(&e.original, &e.translation, &e.status), None),
+            ReviewIssueFilter::CutRisk => {
+                let owned;
+                let p = match pp {
+                    Some(x) => x,
+                    None => {
+                        owned = e.parsed_payload();
+                        &owned
+                    }
+                };
+                let cr = cut_risk(
+                    &p.kind,
+                    &e.category,
+                    &p.path,
+                    p.has_face(),
+                    &e.original,
+                    &e.translation,
+                    &e.status,
+                    ecfg,
+                    measurer,
+                );
+                let ok = cr.is_some();
+                (ok, cr)
+            }
+            ReviewIssueFilter::LongLine => {
+                (!e.translation.is_empty() && has_long_line(&e.translation), None)
+            }
+            ReviewIssueFilter::Foreign => (
+                !e.translation.is_empty() && !foreign_words(&e.translation, &e.original).is_empty(),
+                None,
+            ),
+            ReviewIssueFilter::Stray => (!e.translation.is_empty() && stray(&e.translation), None),
+            ReviewIssueFilter::EnglishLeft => (
+                !e.translation.is_empty() && !english_left(&e.translation, tgt, &e.original).is_empty(),
+                None,
+            ),
+            ReviewIssueFilter::LeftUntranslated => {
+                (left_untranslated(&e.original, &e.translation, tgt), None)
+            }
         }
     }
 
-    fn build_entry_where(filter: &EntryFilter) -> (String, Vec<SqlValue>) {
+    fn escape_like(q: &str) -> String {
+        let mut out = String::with_capacity(q.len() + 4);
+        out.push('%');
+        for ch in q.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('%');
+        out
+    }
+
+    fn build_entry_where_with_search(
+        filter: &EntryFilter,
+        matcher: Option<&SearchMatcher>,
+    ) -> (String, Vec<SqlValue>) {
         let mut clauses = vec!["project_id = ?"];
         let mut args = vec![SqlValue::Text(filter.project_id.clone())];
         if let Some(st) = filter.status.as_deref() {
@@ -780,7 +914,108 @@ impl Storage {
                 args.push(SqlValue::Text(cat.to_string()));
             }
         }
+        if let Some(SearchMatcher::Loose(q)) = matcher {
+            // Push ASCII case-insensitive LIKE prefilter to SQLite so non-matching rows skip Rust decoding.
+            if q.is_ascii() {
+                let pat = Self::escape_like(q);
+                clauses.push(
+                    "(LOWER(original) LIKE ? ESCAPE '\\' OR LOWER(translation) LIKE ? ESCAPE '\\' OR LOWER(speaker) LIKE ? ESCAPE '\\' OR LOWER(file) LIKE ? ESCAPE '\\')",
+                );
+                for _ in 0..4 {
+                    args.push(SqlValue::Text(pat.clone()));
+                }
+            }
+        } else if let Some(SearchMatcher::Exact(q)) = matcher {
+            let pat = Self::escape_like(q);
+            clauses.push(
+                "(original LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\' OR speaker LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..3 {
+                args.push(SqlValue::Text(pat.clone()));
+            }
+        }
         (clauses.join(" AND "), args)
+    }
+
+    fn build_summary(
+        e: EntryRecord,
+        pp: Option<&ParsedPayload>,
+        precomputed_cr: Option<String>,
+        ecfg: &ProjectConfig,
+        measurer: Option<&dyn TextMeasurer>,
+    ) -> EntrySummary {
+        let cr = match precomputed_cr {
+            Some(v) => Some(v),
+            None => {
+                let owned;
+                let p = match pp {
+                    Some(x) => x,
+                    None => {
+                        owned = e.parsed_payload();
+                        &owned
+                    }
+                };
+                cut_risk(
+                    &p.kind,
+                    &e.category,
+                    &p.path,
+                    p.has_face(),
+                    &e.original,
+                    &e.translation,
+                    &e.status,
+                    ecfg,
+                    measurer,
+                )
+            }
+        };
+        let cd = code_diff(&e.original, &e.translation, &e.status);
+        let ll = !e.translation.is_empty() && has_long_line(&e.translation);
+        EntrySummary {
+            id: e.id,
+            file: e.file,
+            category: e.category,
+            status: e.status,
+            original: e.original,
+            translation: e.translation,
+            speaker: e.speaker,
+            error: e.error,
+            reviewed: e.reviewed,
+            check_later: e.check_later,
+            code_diff: cd,
+            long_line: ll,
+            cut_risk: cr,
+        }
+    }
+
+    fn estimate_preview_tokens(
+        items: usize,
+        chars: usize,
+        ja: usize,
+        gcfg: &GlobalConfig,
+        style_len: usize,
+    ) -> (u64, u64) {
+        if items == 0 {
+            return (0, 0);
+        }
+        let batch_size = if gcfg.auto {
+            15usize
+        } else {
+            gcfg.batch_size.max(1) as usize
+        };
+        let max_chars = if gcfg.auto {
+            2500usize
+        } else {
+            gcfg.max_chars.max(200) as usize
+        };
+        let batches =
+            ((items + batch_size - 1) / batch_size).max((chars + max_chars - 1) / max_chars);
+        let body = ja as f64 + (chars - ja) as f64 * 0.3;
+        let in_tok = (body
+            + items as f64 * 15.0
+            + batches as f64 * (400.0 + (style_len as f64 / 3.5).ceil()))
+        .round() as u64;
+        let out_tok = (ja as f64 + (chars - ja) as f64 * 0.36 + items as f64 * 5.0).round() as u64;
+        (in_tok, out_tok)
     }
 
     pub fn query_entries_page(
@@ -789,115 +1024,196 @@ impl Storage {
         page: u32,
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<EntryPage, RpgtlError> {
+        let (ep, _) = self.query_entries_internal(filter, page, false, measurer)?;
+        Ok(ep)
+    }
+
+    pub fn query_entries_with_preview(
+        &self,
+        filter: &EntryFilter,
+        page: u32,
+        measurer: Option<&dyn TextMeasurer>,
+    ) -> Result<(EntryPage, FilterActionPreview), RpgtlError> {
+        self.query_entries_internal(filter, page, true, measurer)
+    }
+
+    fn query_entries_internal(
+        &self,
+        filter: &EntryFilter,
+        page: u32,
+        include_preview: bool,
+        measurer: Option<&dyn TextMeasurer>,
+    ) -> Result<(EntryPage, FilterActionPreview), RpgtlError> {
         let matcher = Self::build_search_matcher(filter)?;
-        let meta = self.get_project(&filter.project_id)?;
-        let pcfg = self.load_project_config(&filter.project_id)?;
-        let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
+        let (meta, pcfg, gcfg) = {
+            let conn = self.conn.lock().unwrap();
+            let m_raw: String = conn
+                .query_row(
+                    "SELECT meta_json FROM projects WHERE id=?1",
+                    params![filter.project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {}", filter.project_id))
+                })?;
+            let p_raw: String = conn.query_row(
+                "SELECT project_config_json FROM projects WHERE id=?1",
+                params![filter.project_id],
+                |r| r.get(0),
+            )?;
+            let g_raw: Option<String> = if include_preview {
+                conn.query_row("SELECT value FROM settings WHERE key='config_json'", [], |r| r.get(0))
+                    .optional()?
+            } else {
+                None
+            };
+            let meta: ProjectMeta = serde_json::from_str(&m_raw)?;
+            let pcfg: ProjectConfig = serde_json::from_str(&p_raw)?;
+            let gcfg: GlobalConfig = match g_raw {
+                Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+                None => GlobalConfig::default(),
+            };
+            (meta, pcfg, gcfg)
+        };
+        let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+        let cached_m = measurer.map(CachedTextMeasurer::new);
+        let eff_m: Option<&dyn TextMeasurer> = cached_m.as_ref().map(|x| x as &dyn TextMeasurer);
+
         let skip = (page as u64) * (PAGE_SIZE as u64);
-        let (where_sql, args) = Self::build_entry_where(filter);
+        let (where_sql, args) = Self::build_entry_where_with_search(filter, matcher.as_ref());
         let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
 
-        let conn = self.conn.lock().unwrap();
-        if simple_sql {
-            let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {where_sql}");
-            let total = conn.query_row(&count_sql, params_from_iter(args.iter()), |r| {
-                r.get::<_, i64>(0)
-            })? as u64;
-            let page_sql = format!(
-                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-                 FROM entries WHERE {where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"
-            );
-            let mut page_args = args;
-            page_args.push(SqlValue::Integer(PAGE_SIZE as i64));
-            page_args.push(SqlValue::Integer(skip as i64));
-            let mut stmt = conn.prepare(&page_sql)?;
-            let mut rows = stmt.query(params_from_iter(page_args.iter()))?;
-            let mut items = Vec::with_capacity(PAGE_SIZE as usize);
-            while let Some(row) = rows.next()? {
-                let e = row_to_entry(row)?;
-                let cr = cut_risk(
-                    &e.kind(),
-                    &e.category,
-                    &e.path(),
-                    e.has_face(),
-                    &e.original,
-                    &e.translation,
-                    &e.status,
-                    &ecfg,
-                    measurer,
+        if simple_sql && !include_preview {
+            let (total, page_rows) = {
+                let conn = self.conn.lock().unwrap();
+                let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {where_sql}");
+                let total = conn.query_row(&count_sql, params_from_iter(args.iter()), |r| {
+                    r.get::<_, i64>(0)
+                })? as u64;
+                let page_sql = format!(
+                    "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                     FROM entries WHERE {where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"
                 );
-                items.push(EntrySummary {
-                    id: e.id,
-                    file: e.file.clone(),
-                    category: e.category.clone(),
-                    status: e.status.clone(),
-                    code_diff: code_diff(&e.original, &e.translation, &e.status),
-                    long_line: !e.translation.is_empty() && has_long_line(&e.translation),
-                    cut_risk: cr,
-                    original: e.original,
-                    translation: e.translation,
-                    speaker: e.speaker,
-                    error: e.error,
-                    reviewed: e.reviewed,
-                    check_later: e.check_later,
-                });
+                let mut page_args = args;
+                page_args.push(SqlValue::Integer(PAGE_SIZE as i64));
+                page_args.push(SqlValue::Integer(skip as i64));
+                let mut stmt = conn.prepare(&page_sql)?;
+                let rows = stmt
+                    .query_map(params_from_iter(page_args.iter()), row_to_entry)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                (total, rows)
+            };
+            // Run CPU/FFI checks strictly outside the SQLite mutex.
+            let items = page_rows
+                .into_iter()
+                .map(|e| Self::build_summary(e, None, None, &ecfg, eff_m))
+                .collect();
+            return Ok((
+                EntryPage {
+                    items,
+                    total,
+                    page,
+                    page_size: PAGE_SIZE,
+                },
+                FilterActionPreview {
+                    total: 0,
+                    edited_count: 0,
+                    est_tokens_in: 0,
+                    est_tokens_out: 0,
+                },
+            ));
+        }
+
+        // Fetch rows then immediately drop conn lock before regex / Kotlin TextMeasurer callbacks.
+        let candidates = {
+            let conn = self.conn.lock().unwrap();
+            let sql = format!(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE {where_sql} ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let out = stmt
+                .query_map(params_from_iter(args.iter()), row_to_entry)?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
+
+        let mut total = 0u64;
+        let mut edited = 0u64;
+        let mut chars = 0usize;
+        let mut ja = 0usize;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut items = Vec::with_capacity(PAGE_SIZE as usize);
+        let need_payload_match = matches!(filter.issue, ReviewIssueFilter::CutRisk);
+        for e in candidates {
+            let pp_opt = if need_payload_match {
+                Some(e.parsed_payload())
+            } else {
+                None
+            };
+            let (matched, pre_cr) = Self::entry_matches(
+                &e,
+                pp_opt.as_ref(),
+                filter,
+                matcher.as_ref(),
+                &meta.tgt,
+                &ecfg,
+                eff_m,
+            );
+            if !matched {
+                continue;
             }
-            return Ok(EntryPage {
+            if include_preview {
+                if e.status == "edited" {
+                    edited += 1;
+                }
+                if !seen.contains(&e.original) {
+                    let n = mask_text(&e.original).text.chars().count();
+                    chars += n;
+                    if meta.src == "ja"
+                        || meta.src == "zh"
+                        || ((meta.src == "auto" || meta.src == "all") && {
+                            let src_val = pp_opt
+                                .as_ref()
+                                .map(|p| p.source.as_str())
+                                .unwrap_or("");
+                            if !src_val.is_empty() {
+                                src_val == "ja"
+                            } else {
+                                e.parsed_payload().source == "ja"
+                            }
+                        })
+                    {
+                        ja += n;
+                    }
+                    seen.insert(e.original.clone());
+                }
+            }
+            if total >= skip && items.len() < PAGE_SIZE as usize {
+                items.push(Self::build_summary(e, pp_opt.as_ref(), pre_cr, &ecfg, eff_m));
+            }
+            total += 1;
+        }
+        let (est_tokens_in, est_tokens_out) = if include_preview {
+            Self::estimate_preview_tokens(seen.len(), chars, ja, &gcfg, pcfg.style.chars().count())
+        } else {
+            (0, 0)
+        };
+        Ok((
+            EntryPage {
                 items,
                 total,
                 page,
                 page_size: PAGE_SIZE,
-            });
-        }
-
-        let sql = format!(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE {where_sql} ORDER BY id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(args.iter()))?;
-        let mut total = 0u64;
-        let mut items = Vec::with_capacity(PAGE_SIZE as usize);
-        while let Some(row) = rows.next()? {
-            let e = row_to_entry(row)?;
-            if Self::entry_matches(&e, filter, matcher.as_ref(), &meta.tgt, &ecfg, measurer) {
-                if total >= skip && items.len() < PAGE_SIZE as usize {
-                    let cr = cut_risk(
-                        &e.kind(),
-                        &e.category,
-                        &e.path(),
-                        e.has_face(),
-                        &e.original,
-                        &e.translation,
-                        &e.status,
-                        &ecfg,
-                        measurer,
-                    );
-                    items.push(EntrySummary {
-                        id: e.id,
-                        file: e.file.clone(),
-                        category: e.category.clone(),
-                        status: e.status.clone(),
-                        code_diff: code_diff(&e.original, &e.translation, &e.status),
-                        long_line: !e.translation.is_empty() && has_long_line(&e.translation),
-                        cut_risk: cr,
-                        original: e.original,
-                        translation: e.translation,
-                        speaker: e.speaker,
-                        error: e.error,
-                        reviewed: e.reviewed,
-                        check_later: e.check_later,
-                    });
-                }
-                total += 1;
-            }
-        }
-        Ok(EntryPage {
-            items,
-            total,
-            page,
-            page_size: PAGE_SIZE,
-        })
+            },
+            FilterActionPreview {
+                total,
+                edited_count: edited,
+                est_tokens_in,
+                est_tokens_out,
+            },
+        ))
     }
 
     pub fn collect_filtered_ids(
@@ -906,34 +1222,56 @@ impl Storage {
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<Vec<i64>, RpgtlError> {
         let matcher = Self::build_search_matcher(filter)?;
-        let (where_sql, args) = Self::build_entry_where(filter);
+        let (where_sql, args) = Self::build_entry_where_with_search(filter, matcher.as_ref());
         let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
         if simple_sql {
             let conn = self.conn.lock().unwrap();
             let sql = format!("SELECT id FROM entries WHERE {where_sql} ORDER BY id ASC");
             let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(args.iter()))?;
-            let mut ids = Vec::new();
-            while let Some(row) = rows.next()? {
-                ids.push(row.get(0)?);
-            }
+            let ids = stmt
+                .query_map(params_from_iter(args.iter()), |r| r.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
             return Ok(ids);
         }
 
-        let meta = self.get_project(&filter.project_id)?;
-        let pcfg = self.load_project_config(&filter.project_id)?;
-        let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-        let conn = self.conn.lock().unwrap();
-        let sql = format!(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE {where_sql} ORDER BY id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(args.iter()))?;
+        let (meta, pcfg, candidates) = {
+            let conn = self.conn.lock().unwrap();
+            let m_raw: String = conn
+                .query_row(
+                    "SELECT meta_json FROM projects WHERE id=?1",
+                    params![filter.project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {}", filter.project_id))
+                })?;
+            let p_raw: String = conn.query_row(
+                "SELECT project_config_json FROM projects WHERE id=?1",
+                params![filter.project_id],
+                |r| r.get(0),
+            )?;
+            let sql = format!(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE {where_sql} ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(args.iter()), row_to_entry)?
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                serde_json::from_str::<ProjectMeta>(&m_raw)?,
+                serde_json::from_str::<ProjectConfig>(&p_raw)?,
+                rows,
+            )
+        };
+        let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+        let cached_m = measurer.map(CachedTextMeasurer::new);
+        let eff_m: Option<&dyn TextMeasurer> = cached_m.as_ref().map(|x| x as &dyn TextMeasurer);
+
         let mut ids = Vec::new();
-        while let Some(row) = rows.next()? {
-            let e = row_to_entry(row)?;
-            if Self::entry_matches(&e, filter, matcher.as_ref(), &meta.tgt, &ecfg, measurer) {
+        for e in candidates {
+            if Self::entry_matches(&e, None, filter, matcher.as_ref(), &meta.tgt, &ecfg, eff_m).0 {
                 ids.push(e.id);
             }
         }
@@ -948,7 +1286,7 @@ impl Storage {
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<Option<i64>, RpgtlError> {
         let matcher = Self::build_search_matcher(filter)?;
-        let (where_sql, args) = Self::build_entry_where(filter);
+        let (where_sql, args) = Self::build_entry_where_with_search(filter, matcher.as_ref());
         let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
         if simple_sql {
             let conn = self.conn.lock().unwrap();
@@ -980,46 +1318,83 @@ impl Storage {
             return Ok(hit);
         }
 
-        let meta = self.get_project(&filter.project_id)?;
-        let pcfg = self.load_project_config(&filter.project_id)?;
-        let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-        let conn = self.conn.lock().unwrap();
-        let sql = format!(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE {where_sql} ORDER BY id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(args.iter()))?;
-        let mut prev_id = None;
-        let mut seen_current = false;
-        while let Some(row) = rows.next()? {
-            let e = row_to_entry(row)?;
-            if !Self::entry_matches(&e, filter, matcher.as_ref(), &meta.tgt, &ecfg, measurer) {
-                continue;
-            }
-            match dir {
-                NeighborDirection::Prev => {
-                    if e.id == current_entry_id {
-                        return Ok(prev_id);
-                    }
-                    prev_id = Some(e.id);
-                }
-                NeighborDirection::Next => {
-                    if seen_current {
-                        return Ok(Some(e.id));
-                    }
-                    if e.id == current_entry_id {
-                        seen_current = true;
-                    }
-                }
-                NeighborDirection::NextError => {
-                    if seen_current && e.status == "error" {
-                        return Ok(Some(e.id));
-                    }
-                    if e.id == current_entry_id {
-                        seen_current = true;
-                    }
-                }
+        // Non-simple path: check direction directly in SQL ORDER BY and evaluate outside mutex.
+        let (meta, pcfg, current_row, candidates) = {
+            let conn = self.conn.lock().unwrap();
+            let m_raw: String = conn
+                .query_row(
+                    "SELECT meta_json FROM projects WHERE id=?1",
+                    params![filter.project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {}", filter.project_id))
+                })?;
+            let p_raw: String = conn.query_row(
+                "SELECT project_config_json FROM projects WHERE id=?1",
+                params![filter.project_id],
+                |r| r.get(0),
+            )?;
+            let cur_sql = format!(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE {where_sql} AND id = ? LIMIT 1"
+            );
+            let mut cur_args = args.clone();
+            cur_args.push(SqlValue::Integer(current_entry_id));
+            let current_row = conn
+                .query_row(&cur_sql, params_from_iter(cur_args.iter()), row_to_entry)
+                .optional()?;
+            let Some(cur) = current_row else {
+                return Ok(None);
+            };
+            let cand_sql = match dir {
+                NeighborDirection::Prev => format!(
+                    "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                     FROM entries WHERE {where_sql} AND id < ? ORDER BY id DESC"
+                ),
+                NeighborDirection::Next => format!(
+                    "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                     FROM entries WHERE {where_sql} AND id > ? ORDER BY id ASC"
+                ),
+                NeighborDirection::NextError => format!(
+                    "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                     FROM entries WHERE {where_sql} AND id > ? AND status = 'error' ORDER BY id ASC"
+                ),
+            };
+            let mut q_args = args;
+            q_args.push(SqlValue::Integer(current_entry_id));
+            let mut stmt = conn.prepare(&cand_sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(q_args.iter()), row_to_entry)?
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                serde_json::from_str::<ProjectMeta>(&m_raw)?,
+                serde_json::from_str::<ProjectConfig>(&p_raw)?,
+                cur,
+                rows,
+            )
+        };
+        let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+        let cached_m = measurer.map(CachedTextMeasurer::new);
+        let eff_m: Option<&dyn TextMeasurer> = cached_m.as_ref().map(|x| x as &dyn TextMeasurer);
+
+        if !Self::entry_matches(
+            &current_row,
+            None,
+            filter,
+            matcher.as_ref(),
+            &meta.tgt,
+            &ecfg,
+            eff_m,
+        )
+        .0
+        {
+            return Ok(None);
+        }
+        for e in candidates {
+            if Self::entry_matches(&e, None, filter, matcher.as_ref(), &meta.tgt, &ecfg, eff_m).0 {
+                return Ok(Some(e.id));
             }
         }
         Ok(None)
@@ -1030,168 +1405,132 @@ impl Storage {
         filter: &EntryFilter,
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<FilterActionPreview, RpgtlError> {
-        let matcher = Self::build_search_matcher(filter)?;
-        let meta = self.get_project(&filter.project_id)?;
-        let pcfg = self.load_project_config(&filter.project_id)?;
-        let gcfg = self.load_global_config().unwrap_or_default();
-        let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-        let (where_sql, args) = Self::build_entry_where(filter);
-        let sql = format!(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE {where_sql} ORDER BY id ASC"
-        );
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(args.iter()))?;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut total = 0u64;
-        let mut edited = 0u64;
-        let mut chars = 0usize;
-        let mut ja = 0usize;
-        while let Some(row) = rows.next()? {
-            let e = row_to_entry(row)?;
-            if Self::entry_matches(&e, filter, matcher.as_ref(), &meta.tgt, &ecfg, measurer) {
-                total += 1;
-                if e.status == "edited" {
-                    edited += 1;
-                }
-                if seen.insert(e.original.clone()) {
-                    let n = mask_text(&e.original).text.chars().count();
-                    chars += n;
-                    if meta.src == "ja"
-                        || meta.src == "zh"
-                        || ((meta.src == "auto" || meta.src == "all") && e.source() == "ja")
-                    {
-                        ja += n;
-                    }
-                }
-            }
-        }
-        let items = seen.len();
-        let (est_tokens_in, est_tokens_out) = if items == 0 {
-            (0, 0)
-        } else {
-            let batch_size = if gcfg.auto {
-                15usize
-            } else {
-                gcfg.batch_size.max(1) as usize
-            };
-            let max_chars = if gcfg.auto {
-                2500usize
-            } else {
-                gcfg.max_chars.max(200) as usize
-            };
-            let batches = ((items + batch_size - 1) / batch_size)
-                .max((chars + max_chars - 1) / max_chars);
-            let body = ja as f64 + (chars - ja) as f64 * 0.3;
-            let in_tok = (body
-                + items as f64 * 15.0
-                + batches as f64 * (400.0 + (pcfg.style.chars().count() as f64 / 3.5).ceil()))
-            .round() as u64;
-            let out_tok = (ja as f64 + (chars - ja) as f64 * 0.36 + items as f64 * 5.0).round() as u64;
-            (in_tok, out_tok)
-        };
-        Ok(FilterActionPreview {
-            total,
-            edited_count: edited,
-            est_tokens_in,
-            est_tokens_out,
-        })
+        let (_, preview) = self.query_entries_internal(filter, 0, true, measurer)?;
+        Ok(preview)
     }
 
     pub fn get_entry_detail(&self, project_id: &str, entry_id: i64) -> Result<EntryDetail, RpgtlError> {
-        let meta = self.get_project(project_id)?;
-        let pcfg = self.load_project_config(project_id)?;
-        let ecfg = eff_cfg(&meta.msg_plugins, &pcfg);
-        let gl = parse_glossary(&pcfg.glossary);
+        let (meta, pcfg, e, ctx, same_file_cands, other_file_cands) = {
+            let conn = self.conn.lock().unwrap();
+            let m_raw: String = conn
+                .query_row("SELECT meta_json FROM projects WHERE id=?1", params![project_id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {project_id}")))?;
+            let p_raw: String = conn.query_row(
+                "SELECT project_config_json FROM projects WHERE id=?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+            let e: EntryRecord = conn.query_row(
+                "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                 FROM entries WHERE project_id=?1 AND id=?2",
+                params![project_id, entry_id],
+                row_to_entry,
+            )?;
+            let mut ctx_stmt = conn.prepare(
+                "SELECT original, translation FROM entries WHERE project_id=?1 AND file=?2 AND id<?3 ORDER BY id DESC LIMIT 3",
+            )?;
+            let mut ctx: Vec<(String, String)> = ctx_stmt
+                .query_map(params![project_id, e.file, e.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            ctx.reverse();
 
-        let conn = self.conn.lock().unwrap();
-        let e: EntryRecord = conn.query_row(
-            "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
-             FROM entries WHERE project_id=?1 AND id=?2",
-            params![project_id, entry_id],
-            row_to_entry,
-        )?;
+            let mut s1 = conn.prepare(
+                "SELECT id, original, translation FROM entries
+                 WHERE project_id=?1 AND id!=?2 AND file=?3
+                   AND status IN ('done','edited') AND translation!=''
+                   AND LENGTH(original)<=160
+                 LIMIT 1000",
+            )?;
+            let c1: Vec<(i64, String, String)> = s1
+                .query_map(params![project_id, e.id, e.file], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let mut ctx_stmt = conn.prepare(
-            "SELECT original, translation FROM entries WHERE project_id=?1 AND file=?2 AND id<?3 ORDER BY id DESC LIMIT 3",
-        )?;
-        let mut ctx: Vec<(String, String)> = ctx_stmt
-            .query_map(params![project_id, e.file, e.id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        ctx.reverse();
+            let mut s2 = conn.prepare(
+                "SELECT id, original, translation FROM entries
+                 WHERE project_id=?1 AND id!=?2 AND file!=?3
+                   AND status IN ('done','edited') AND translation!=''
+                   AND LENGTH(original)<=160
+                 LIMIT 2000",
+            )?;
+            let c2: Vec<(i64, String, String)> = s2
+                .query_map(params![project_id, e.id, e.file], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let glossary_hits = terms_for(&gl, &format!("{}\n{}", e.original, e.speaker));
+            (
+                serde_json::from_str::<ProjectMeta>(&m_raw)?,
+                serde_json::from_str::<ProjectConfig>(&p_raw)?,
+                e,
+                ctx,
+                c1,
+                c2,
+            )
+        };
 
-        // Top similar translated entries: prioritize same file first, filter length in SQLite
+        // Run glossary matching, 3000 bigram similarities, and QA checks outside the DB mutex.
+        let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+        let gl_raw = parse_glossary(&pcfg.glossary);
+        let gl = GlossaryMatcher::new(&gl_raw);
+        let glossary_hits = if e.speaker.is_empty() {
+            gl.terms_for(&e.original)
+        } else {
+            gl.terms_for(&format!("{}\n{}", e.original, e.speaker))
+        };
+
+        let profile = BigramProfile::new(&e.original);
+        let mut scratch_norm = String::new();
+        let mut scratch_map = HashMap::new();
         let mut sims = Vec::new();
-        let mut push_sims = |sql: &str, p_file: &str| -> Result<(), RpgtlError> {
-            let mut sim_stmt = conn.prepare(sql)?;
-            let mut sim_rows = sim_stmt.query(params![project_id, e.id, p_file])?;
-            while let Some(r) = sim_rows.next()? {
-                let sid: i64 = r.get(0)?;
-                let orig: String = r.get(1)?;
-                let tr: String = r.get(2)?;
-                if orig != e.original {
-                    let sc = similarity(&e.original, &orig);
-                    if sc >= 0.55 {
-                        sims.push(SimilarRef {
-                            id: sid,
-                            original: orig,
-                            translation: tr,
-                            score: sc,
-                        });
-                    }
+        for (sid, orig, tr) in same_file_cands.into_iter().chain(other_file_cands) {
+            if orig != e.original {
+                let sc = profile.similarity_to(&orig, &mut scratch_norm, &mut scratch_map);
+                if sc >= 0.55 {
+                    sims.push(SimilarRef {
+                        id: sid,
+                        original: orig,
+                        translation: tr,
+                        score: sc,
+                    });
                 }
             }
-            Ok(())
-        };
-        push_sims(
-            "SELECT id, original, translation FROM entries
-             WHERE project_id=?1 AND id!=?2 AND file=?3
-               AND status IN ('done','edited') AND translation!=''
-               AND LENGTH(original)<=160
-             LIMIT 1000",
-            &e.file,
-        )?;
-        push_sims(
-            "SELECT id, original, translation FROM entries
-             WHERE project_id=?1 AND id!=?2 AND file!=?3
-               AND status IN ('done','edited') AND translation!=''
-               AND LENGTH(original)<=160
-             LIMIT 2000",
-            &e.file,
-        )?;
+        }
         sims.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         sims.truncate(3);
 
+        let pp = e.parsed_payload();
         let cr = cut_risk(
-            &e.kind(),
+            &pp.kind,
             &e.category,
-            &e.path(),
-            e.has_face(),
+            &pp.path,
+            pp.has_face(),
             &e.original,
             &e.translation,
             &e.status,
             &ecfg,
             None,
         );
+        let cd = code_diff(&e.original, &e.translation, &e.status);
+        let ll = !e.translation.is_empty() && has_long_line(&e.translation);
         Ok(EntryDetail {
             id: e.id,
-            file: e.file.clone(),
-            path: e.path(),
-            kind: e.kind(),
-            category: e.category.clone(),
-            status: e.status.clone(),
-            code_diff: code_diff(&e.original, &e.translation, &e.status),
-            long_line: !e.translation.is_empty() && has_long_line(&e.translation),
-            cut_risk: cr,
+            file: e.file,
+            path: pp.path,
+            kind: pp.kind,
+            category: e.category,
+            status: e.status,
             original: e.original,
             translation: e.translation,
             speaker: e.speaker,
             error: e.error,
             reviewed: e.reviewed,
             check_later: e.check_later,
+            code_diff: cd,
+            long_line: ll,
+            cut_risk: cr,
             context_before: ctx,
             glossary_hits,
             similar_refs: sims,
@@ -1261,21 +1600,22 @@ impl Storage {
         check_later: Option<bool>,
         skipped: Option<bool>,
     ) -> Result<(), RpgtlError> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         if let Some(r) = reviewed {
-            conn.execute(
+            tx.execute(
                 "UPDATE entries SET reviewed=?1 WHERE project_id=?2 AND id=?3",
                 params![if r { 1 } else { 0 }, project_id, entry_id],
             )?;
         }
         if let Some(cl) = check_later {
-            conn.execute(
+            tx.execute(
                 "UPDATE entries SET check_later=?1 WHERE project_id=?2 AND id=?3",
                 params![if cl { 1 } else { 0 }, project_id, entry_id],
             )?;
         }
         if let Some(sk) = skipped {
-            let cur_tr: String = conn.query_row(
+            let cur_tr: String = tx.query_row(
                 "SELECT translation FROM entries WHERE project_id=?1 AND id=?2",
                 params![project_id, entry_id],
                 |r| r.get(0),
@@ -1287,11 +1627,12 @@ impl Storage {
             } else {
                 "pending"
             };
-            conn.execute(
+            tx.execute(
                 "UPDATE entries SET status=?1 WHERE project_id=?2 AND id=?3",
                 params![new_status, project_id, entry_id],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1338,7 +1679,14 @@ impl Storage {
             "UPDATE entries SET translation=?1, status='edited', error='', reviewed=?2
              WHERE project_id=?3 AND id!=?4 AND original=?5 AND speaker=?6
                AND status NOT IN ('skipped','translating')",
-            params![translation, if reviewed { 1 } else { 0 }, project_id, entry_id, orig, sp],
+            params![
+                translation,
+                if reviewed { 1 } else { 0 },
+                project_id,
+                entry_id,
+                orig,
+                sp
+            ],
         )?;
         Ok(n as u64)
     }
@@ -1352,18 +1700,27 @@ impl Storage {
         measurer: Option<&dyn TextMeasurer>,
     ) -> Result<BulkReplaceResult, RpgtlError> {
         if find.is_empty() {
-            return Err(RpgtlError::InvalidInput("Teks yang dicari tidak boleh kosong".to_string()));
+            return Err(RpgtlError::InvalidInput(
+                "Teks yang dicari tidak boleh kosong".to_string(),
+            ));
         }
         let re = if case_sensitive {
             Regex::new(&regex::escape(find)).unwrap()
         } else {
             Regex::new(&format!("(?i){}", regex::escape(find))).unwrap()
         };
-        let mask_re = mask_regex();
-        let mut updated = 0u64;
         let mut skipped_escapes = 0u64;
 
         let mut apply_replace = |tr: &str| -> Option<String> {
+            if !may_have_mask_token(tr) {
+                let replaced = re.replace_all(tr, regex::NoExpand(replace));
+                return if replaced != tr {
+                    Some(replaced.into_owned())
+                } else {
+                    None
+                };
+            }
+            let mask_re = mask_regex();
             let mut next = String::with_capacity(tr.len());
             let mut last = 0usize;
             let mut changed = false;
@@ -1390,65 +1747,97 @@ impl Storage {
                 changed = true;
             }
             next.push_str(&rtail);
-            if changed { Some(next) } else { None }
+            if changed {
+                Some(next)
+            } else {
+                None
+            }
         };
 
         let matcher = Self::build_search_matcher(filter)?;
+        let (where_sql, args) = Self::build_entry_where_with_search(filter, matcher.as_ref());
         let simple_sql = matcher.is_none() && matches!(filter.issue, ReviewIssueFilter::All);
 
-        if simple_sql {
-            let (where_sql, args) = Self::build_entry_where(filter);
-            let mut changes: Vec<(i64, String)> = Vec::new();
-            let mut conn = self.conn.lock().unwrap();
-            {
+        let changes: Vec<(i64, String)> = if simple_sql {
+            let rows: Vec<(i64, String)> = {
+                let conn = self.conn.lock().unwrap();
                 let sql = format!(
                     "SELECT id, translation FROM entries WHERE {where_sql} AND translation != '' ORDER BY id ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(args.iter()))?;
-                while let Some(r) = rows.next()? {
-                    let id: i64 = r.get(0)?;
-                    let tr: String = r.get(1)?;
-                    if let Some(next) = apply_replace(&tr) {
-                        changes.push((id, next));
-                    }
-                }
-            }
-            if !changes.is_empty() {
-                let tx = conn.transaction()?;
+                let out = stmt
+                    .query_map(params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            };
+            rows.into_iter()
+                .filter_map(|(id, tr)| apply_replace(&tr).map(|next| (id, next)))
+                .collect()
+        } else {
+            let (meta, pcfg, candidates) = {
+                let conn = self.conn.lock().unwrap();
+                let m_raw: String = conn
+                    .query_row(
+                        "SELECT meta_json FROM projects WHERE id=?1",
+                        params![filter.project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        RpgtlError::InvalidInput(format!(
+                            "Proyek tidak ditemukan: {}",
+                            filter.project_id
+                        ))
+                    })?;
+                let p_raw: String = conn.query_row(
+                    "SELECT project_config_json FROM projects WHERE id=?1",
+                    params![filter.project_id],
+                    |r| r.get(0),
+                )?;
+                let sql = format!(
+                    "SELECT id, project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json
+                     FROM entries WHERE {where_sql} AND translation != '' ORDER BY id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params_from_iter(args.iter()), row_to_entry)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                (
+                    serde_json::from_str::<ProjectMeta>(&m_raw)?,
+                    serde_json::from_str::<ProjectConfig>(&p_raw)?,
+                    rows,
+                )
+            };
+            let ecfg = eff_cfg_cow(&meta.msg_plugins, &pcfg);
+            let cached_m = measurer.map(CachedTextMeasurer::new);
+            let eff_m: Option<&dyn TextMeasurer> =
+                cached_m.as_ref().map(|x| x as &dyn TextMeasurer);
+            // Single-pass filter + replace strictly outside the DB mutex.
+            let mut out = Vec::new();
+            for e in candidates {
+                if Self::entry_matches(&e, None, filter, matcher.as_ref(), &meta.tgt, &ecfg, eff_m).0
                 {
-                    let mut upd = tx.prepare("UPDATE entries SET translation=?1 WHERE id=?2")?;
-                    for (id, next) in changes {
-                        upd.execute(params![next, id])?;
-                        updated += 1;
+                    if let Some(next) = apply_replace(&e.translation) {
+                        out.push((e.id, next));
                     }
                 }
-                tx.commit()?;
             }
-            return Ok(BulkReplaceResult {
-                updated,
-                skipped_escapes,
-            });
-        }
+            out
+        };
 
-        let ids = self.collect_filtered_ids(filter, measurer)?;
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        {
-            let mut sel = tx.prepare("SELECT translation FROM entries WHERE id=?1")?;
-            let mut upd = tx.prepare("UPDATE entries SET translation=?1 WHERE id=?2")?;
-            for id in ids {
-                let tr: String = sel.query_row(params![id], |r| r.get(0))?;
-                if tr.is_empty() {
-                    continue;
-                }
-                if let Some(next) = apply_replace(&tr) {
+        let mut updated = 0u64;
+        if !changes.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            {
+                let mut upd = tx.prepare("UPDATE entries SET translation=?1 WHERE id=?2")?;
+                for (id, next) in changes {
                     upd.execute(params![next, id])?;
                     updated += 1;
                 }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(BulkReplaceResult {
             updated,
             skipped_escapes,
@@ -1456,38 +1845,51 @@ impl Storage {
     }
 
     pub fn scan_done_entries(&self, project_id: &str) -> Result<u64, RpgtlError> {
-        let meta = self.get_project(project_id)?;
-        let mut updates = Vec::new();
-        {
+        let (meta, rows) = {
             let conn = self.conn.lock().unwrap();
+            let m_raw: String = conn
+                .query_row(
+                    "SELECT meta_json FROM projects WHERE id=?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    RpgtlError::InvalidInput(format!("Proyek tidak ditemukan: {project_id}"))
+                })?;
             let mut stmt = conn.prepare(
                 "SELECT id, original, translation FROM entries WHERE project_id=?1 AND status='done'",
             )?;
-            let mut rows = stmt.query(params![project_id])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let orig: String = r.get(1)?;
-                let tr: String = r.get(2)?;
-                let reason = if stray(&tr) {
-                    Some(ui_msg::STRAY.to_string())
+            let rows: Vec<(i64, String, String)> = stmt
+                .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            (serde_json::from_str::<ProjectMeta>(&m_raw)?, rows)
+        };
+        let mut updates = Vec::new();
+        for (id, orig, tr) in rows {
+            let reason = if stray(&tr) {
+                Some(ui_msg::STRAY.to_string())
+            } else {
+                let fw = foreign_words(&tr, &orig);
+                if !fw.is_empty() {
+                    let sample = fw.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                    Some(format!(
+                        "Ada kata bahasa asing (Prancis/Spanyol/Portugis/dll) yang muncul: {sample}"
+                    ))
+                } else if !english_left(&tr, &meta.tgt, &orig).is_empty()
+                    || !garbled(&tr, &orig).is_empty()
+                {
+                    Some(ui_msg::ENG.to_string())
+                } else if len_off(&tr, &orig) {
+                    Some(ui_msg::LEN.to_string())
+                } else if num_diff(&orig, &tr) {
+                    Some(ui_msg::NUM.to_string())
                 } else {
-                    let fw = foreign_words(&tr, &orig);
-                    if !fw.is_empty() {
-                        let sample = fw.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                        Some(format!("Ada kata bahasa asing (Prancis/Spanyol/Portugis/dll) yang muncul: {sample}"))
-                    } else if !english_left(&tr, &meta.tgt, &orig).is_empty() || !garbled(&tr, &orig).is_empty() {
-                        Some(ui_msg::ENG.to_string())
-                    } else if len_off(&tr, &orig) {
-                        Some(ui_msg::LEN.to_string())
-                    } else if num_diff(&orig, &tr) {
-                        Some(ui_msg::NUM.to_string())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(msg) = reason {
-                    updates.push((id, tr, "error".to_string(), msg, false));
+                    None
                 }
+            };
+            if let Some(msg) = reason {
+                updates.push((id, tr, "error".to_string(), msg, false));
             }
         }
         let n = updates.len() as u64;
@@ -1517,15 +1919,34 @@ impl Storage {
         Ok(total)
     }
 
-    pub fn cache_get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, RpgtlError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT value FROM cache WHERE key=?1")?;
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            let v: Option<String> = stmt.query_row(params![k], |r| r.get(0)).optional()?;
-            out.push(v);
+    pub fn cache_get_many_cancel(
+        &self,
+        keys: &[String],
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Option<String>>, RpgtlError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let mut found: HashMap<String, String> = HashMap::with_capacity(keys.len().min(4096));
+        for chunk in keys.chunks(500) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(vec![None; keys.len()]);
+            }
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT key, value FROM cache WHERE key IN ({placeholders})");
+            let args: Vec<SqlValue> = chunk.iter().map(|k| SqlValue::Text(k.clone())).collect();
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(args.iter()))?;
+            while let Some(r) = rows.next()? {
+                found.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+        Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
+    }
+
+    pub fn cache_get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, RpgtlError> {
+        self.cache_get_many_cancel(keys, None)
     }
 
     pub fn cache_put_many(&self, items: &[(String, String)]) -> Result<(), RpgtlError> {
@@ -1539,6 +1960,60 @@ impl Storage {
             )?;
             for (k, v) in items {
                 stmt.execute(params![k, v, t])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cache_put_and_update_entries(
+        &self,
+        cache_items: &[(String, String)],
+        updates: &[(i64, String, String, String, bool)],
+    ) -> Result<(), RpgtlError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !cache_items.is_empty() {
+            let t = now_ms();
+            let mut stmt = tx.prepare(
+                "INSERT INTO cache(key, value, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            )?;
+            for (k, v) in cache_items {
+                stmt.execute(params![k, v, t])?;
+            }
+        }
+        if !updates.is_empty() {
+            let mut stmt = tx.prepare(
+                "UPDATE entries SET translation=?1, status=?2, error=?3, reviewed=?4 WHERE id=?5",
+            )?;
+            for (id, tr, status, err, rev) in updates {
+                stmt.execute(params![tr, status, err, if *rev { 1 } else { 0 }, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cache_delete_and_update_entries(
+        &self,
+        keys: &[String],
+        updates: &[(i64, String, String, String, bool)],
+    ) -> Result<(), RpgtlError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !keys.is_empty() {
+            let mut stmt = tx.prepare("DELETE FROM cache WHERE key=?1")?;
+            for k in keys {
+                stmt.execute(params![k])?;
+            }
+        }
+        if !updates.is_empty() {
+            let mut stmt = tx.prepare(
+                "UPDATE entries SET translation=?1, status=?2, error=?3, reviewed=?4 WHERE id=?5",
+            )?;
+            for (id, tr, status, err, rev) in updates {
+                stmt.execute(params![tr, status, err, if *rev { 1 } else { 0 }, id])?;
             }
         }
         tx.commit()?;
@@ -1567,20 +2042,31 @@ impl Storage {
 
     pub fn reset_all(&self) -> Result<(), RpgtlError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM projects; DELETE FROM cache; DELETE FROM settings; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute_batch(
+            "DELETE FROM projects; DELETE FROM cache; DELETE FROM settings; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
         Ok(())
     }
 
     pub fn storage_stats(&self) -> Result<StorageStats, RpgtlError> {
-        let db_bytes = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let main_bytes = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = self.db_path.with_extension(
+            self.db_path
+                .extension()
+                .map(|e| format!("{}-wal", e.to_string_lossy()))
+                .unwrap_or_else(|| "wal".to_string()),
+        );
+        let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let db_bytes = main_bytes + wal_bytes;
         let conn = self.conn.lock().unwrap();
         let cache_count: i64 = conn.query_row("SELECT COUNT(*) FROM cache", [], |r| r.get(0))?;
         let cache_bytes: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) FROM cache",
+            "SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) FROM cache",
             [],
             |r| r.get(0),
         )?;
-        let project_count: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+        let project_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
         let entry_count: i64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
         Ok(StorageStats {
             db_bytes,
@@ -1591,7 +2077,11 @@ impl Storage {
         })
     }
 
-    pub(crate) fn insert_project_meta_stub(&self, id: &str, pcfg: &ProjectConfig) -> Result<(), RpgtlError> {
+    pub(crate) fn insert_project_meta_stub(
+        &self,
+        id: &str,
+        pcfg: &ProjectConfig,
+    ) -> Result<(), RpgtlError> {
         let meta = ProjectMeta {
             id: id.to_string(),
             engine: "MV".to_string(),
@@ -1617,25 +2107,38 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO projects(id, meta_json, project_config_json, updated_at) VALUES(?1, ?2, ?3, ?4)",
-            params![id, serde_json::to_string(&meta)?, serde_json::to_string(pcfg)?, meta.updated_at],
+            params![
+                id,
+                serde_json::to_string(&meta)?,
+                serde_json::to_string(pcfg)?,
+                meta.updated_at
+            ],
         )?;
         Ok(())
     }
 
-    pub(crate) fn skip_key_only_for_project(&self, project_id: &str) -> Result<u64, RpgtlError> {
-        let mut ids = Vec::new();
-        {
+    pub(crate) fn skip_key_only_for_project_cancel(
+        &self,
+        project_id: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<u64, RpgtlError> {
+        let rows: Vec<(i64, String)> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
                 "SELECT id, original FROM entries WHERE project_id=?1 AND status IN ('pending','error','translating')",
             )?;
-            let mut rows = stmt.query(params![project_id])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let orig: String = r.get(1)?;
-                if key_only(&orig) {
-                    ids.push(id);
-                }
+            let out = stmt
+                .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
+        let mut ids = Vec::new();
+        for (i, (id, orig)) in rows.into_iter().enumerate() {
+            if (i & 255) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(0);
+            }
+            if key_only(&orig) {
+                ids.push(id);
             }
         }
         if ids.is_empty() {
@@ -1644,7 +2147,9 @@ impl Storage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare("UPDATE entries SET status='skipped', translation='', error='' WHERE id=?1")?;
+            let mut stmt = tx.prepare(
+                "UPDATE entries SET status='skipped', translation='', error='' WHERE id=?1",
+            )?;
             for id in &ids {
                 stmt.execute(params![id])?;
             }
@@ -1678,6 +2183,26 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRecord> {
     })
 }
 
+#[derive(Serialize)]
+struct ImportPayloadOut<'a> {
+    path: &'a str,
+    kind: &'a str,
+    order: usize,
+    #[serde(rename = "lineCount")]
+    line_count: usize,
+    meta: &'a Value,
+    source: &'a str,
+}
+
+struct PendingEntry {
+    file: String,
+    category: String,
+    hash: String,
+    original: String,
+    speaker: String,
+    payload_json: String,
+}
+
 pub struct ImportSession {
     storage: Storage,
     id: String,
@@ -1685,7 +2210,7 @@ pub struct ImportSession {
     allow: PluginAllow,
     pcfg: ProjectConfig,
     engine_hint: Option<String>,
-    sys_json: Option<Value>,
+    sys_is_mz: bool,
     plugins_raw: Option<String>,
     plugins_path: Option<String>,
     scripts_diag: Option<ScriptsDiag>,
@@ -1699,6 +2224,8 @@ pub struct ImportSession {
     files_count: usize,
     total_entries: usize,
     initialized: bool,
+    pending_orig: Vec<(String, String)>,
+    pending_entries: Vec<PendingEntry>,
 }
 
 impl ImportSession {
@@ -1718,6 +2245,43 @@ impl ImportSession {
         Ok(())
     }
 
+    fn flush_pending(&mut self) -> Result<(), RpgtlError> {
+        if self.pending_orig.is_empty() && self.pending_entries.is_empty() {
+            return Ok(());
+        }
+        self.ensure_project_row()?;
+        let mut conn = self.storage.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !self.pending_orig.is_empty() {
+            let mut ostmt = tx.prepare(
+                "INSERT INTO orig_files(project_id, path, text) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(project_id, path) DO UPDATE SET text=excluded.text",
+            )?;
+            for (path, text) in self.pending_orig.drain(..) {
+                ostmt.execute(params![self.id, path, text])?;
+            }
+        }
+        if !self.pending_entries.is_empty() {
+            let mut estmt = tx.prepare(
+                "INSERT INTO entries(project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json)
+                 VALUES(?1, ?2, ?3, 'pending', ?4, ?5, '', ?6, '', 0, 0, ?7)",
+            )?;
+            for e in self.pending_entries.drain(..) {
+                estmt.execute(params![
+                    self.id,
+                    e.file,
+                    e.category,
+                    e.hash,
+                    e.original,
+                    e.speaker,
+                    e.payload_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn ingest_json(&mut self, norm_path: &str, json_val: &Value, raw_text: &str) -> Result<(), RpgtlError> {
         self.ingest_json_ex(norm_path, json_val, raw_text, true)
     }
@@ -1729,7 +2293,6 @@ impl ImportSession {
         raw_text: &str,
         run_gaps: bool,
     ) -> Result<(), RpgtlError> {
-        self.ensure_project_row()?;
         let opts = ExtractOptions {
             src: self.src.clone(),
             allow: Some(self.allow.clone()),
@@ -1766,42 +2329,41 @@ impl ImportSession {
             }
         }
 
-        let mut conn = self.storage.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO orig_files(project_id, path, text) VALUES(?1, ?2, ?3)
-             ON CONFLICT(project_id, path) DO UPDATE SET text=excluded.text",
-            params![self.id, norm_path, raw_text],
-        )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO entries(project_id, file, category, status, hash, original, translation, speaker, error, reviewed, check_later, payload_json)
-                 VALUES(?1, ?2, ?3, 'pending', ?4, ?5, '', ?6, '', 0, 0, ?7)",
-            )?;
-            for e in &extracted {
-                let speaker = e.meta.get("speaker").and_then(Value::as_str).unwrap_or("");
-                let payload = json!({
-                    "path": e.path,
-                    "kind": e.kind,
-                    "order": e.order,
-                    "lineCount": e.line_count,
-                    "meta": e.meta,
-                    "source": e.source,
-                });
-                stmt.execute(params![
-                    self.id,
-                    e.file,
-                    e.category,
-                    sha256_hex(&e.original),
-                    e.original,
-                    speaker,
-                    serde_json::to_string(&payload)?,
-                ])?;
-            }
+        self.pending_orig
+            .push((norm_path.to_string(), raw_text.to_string()));
+        let added_count = extracted.len();
+        self.pending_entries.reserve(added_count);
+        for e in extracted {
+            let speaker = e
+                .meta
+                .get("speaker")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let payload_json = serde_json::to_string(&ImportPayloadOut {
+                path: &e.path,
+                kind: &e.kind,
+                order: e.order,
+                line_count: e.line_count,
+                meta: &e.meta,
+                source: &e.source,
+            })?;
+            let hash = sha256_hex(&e.original);
+            self.pending_entries.push(PendingEntry {
+                file: e.file,
+                category: e.category,
+                hash,
+                original: e.original,
+                speaker,
+                payload_json,
+            });
         }
-        tx.commit()?;
         self.files_count += 1;
-        self.total_entries += extracted.len();
+        self.total_entries += added_count;
+        // Batch commits across files while bounding in-memory pending entries on mobile devices.
+        if self.pending_orig.len() >= 20 || self.pending_entries.len() >= 2000 {
+            self.flush_pending()?;
+        }
         Ok(())
     }
 
@@ -1810,7 +2372,11 @@ impl ImportSession {
             .rsplit(['/', '\\'])
             .find(|s| !s.is_empty())
             .unwrap_or("bahasa.json");
-        let safe = base.replace(['/', '\\'], "_");
+        let safe = if base.contains(['/', '\\']) {
+            base.replace(['/', '\\'], "_")
+        } else {
+            base.to_string()
+        };
         let path = format!("languages/{safe}");
         let has_bom = data.starts_with(&[0xEF, 0xBB, 0xBF]);
         let txt = match std::str::from_utf8(data) {
@@ -1837,7 +2403,11 @@ impl ImportSession {
         if self.lang_file {
             return self.add_lang_file_bytes(rel_path, data);
         }
-        let fixed = rel_path.replace('\\', "/");
+        let fixed = if rel_path.contains('\\') {
+            std::borrow::Cow::Owned(rel_path.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(rel_path)
+        };
         let low = fixed.to_lowercase();
         if low.ends_with("js/rmmz_core.js") {
             self.engine_hint = Some("MZ".to_string());
@@ -1860,7 +2430,7 @@ impl ImportSession {
         let Some(norm) = normalize_data_path(&fixed) else {
             return Ok(());
         };
-        if norm.to_lowercase().ends_with(".rvdata2") {
+        if norm.len() >= 8 && norm[norm.len() - 8..].eq_ignore_ascii_case(".rvdata2") {
             self.engine_hint = Some("VX Ace".to_string());
             match marshal_to_view(data) {
                 Ok(v) => {
@@ -1871,17 +2441,19 @@ impl ImportSession {
             }
         } else {
             let txt = match std::str::from_utf8(data) {
-                Ok(s) => s.to_string(),
+                Ok(s) => s,
                 Err(_) => {
                     self.broken.push(norm);
                     return Ok(());
                 }
             };
-            let clean = txt.strip_prefix('\u{feff}').unwrap_or(&txt);
+            let clean = txt.strip_prefix('\u{feff}').unwrap_or(txt);
             match serde_json::from_str::<Value>(clean) {
                 Ok(v) => {
-                    if norm.ends_with("System.json") {
-                        self.sys_json = Some(v.clone());
+                    if norm.ends_with("System.json")
+                        && (v.get("advanced").is_some() || v.get("itemCategories").is_some())
+                    {
+                        self.sys_is_mz = true;
                     }
                     self.ingest_json(&norm, &v, clean)?;
                 }
@@ -1916,17 +2488,35 @@ impl ImportSession {
     pub fn add_zip_file(&mut self, file: File) -> Result<(), RpgtlError> {
         const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
         let mut zr = ZipStreamReader::open(file)?;
-        let names: Vec<String> = zr.entries().iter().map(|e| e.name.clone()).collect();
-        for name in names {
+        // Filter relevant indices first without cloning tens of thousands of asset filenames.
+        let targets: Vec<(usize, String, bool)> = zr
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                let low = e.name.to_lowercase();
+                let is_rgss = low.ends_with(".rgss3a");
+                if is_rgss
+                    || low.ends_with(".json")
+                    || low.ends_with(".rvdata2")
+                    || low.ends_with("js/plugins.js")
+                    || low.ends_with("js/rmmz_core.js")
+                    || low.ends_with("js/rpg_core.js")
+                {
+                    Some((e.archive_index, e.name.clone(), is_rgss))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (idx, name, is_rgss) in targets {
             sanitize_zip_path(&name)?;
-            let low = name.to_lowercase();
-            if low.ends_with(".rgss3a") {
+            if is_rgss {
                 let tmp = self
                     .storage
                     .cache_dir
                     .join(format!("import-{}.rgss3a", uuid::Uuid::new_v4().simple()));
                 let res = (|| -> Result<(), RpgtlError> {
-                    zr.extract_entry_to_file(&name, &tmp)?;
+                    zr.extract_entry_to_file_by_index(idx, &name, &tmp)?;
                     let f = File::open(&tmp)?;
                     self.add_rgss3a_file(f)
                 })();
@@ -1934,25 +2524,25 @@ impl ImportSession {
                 res?;
                 continue;
             }
-            if low.ends_with(".json")
-                || low.ends_with(".rvdata2")
-                || low.ends_with("js/plugins.js")
-                || low.ends_with("js/rmmz_core.js")
-                || low.ends_with("js/rpg_core.js")
-            {
-                let Some(data) = zr.read_entry_bytes_limited(&name, MAX_JSON_BYTES)? else {
-                    self.broken.push(name);
-                    continue;
-                };
-                self.add_file_bytes(&name, &data)?;
-            }
+            let Some(data) = zr.read_entry_bytes_limited_by_index(idx, &name, MAX_JSON_BYTES)? else {
+                self.broken.push(name);
+                continue;
+            };
+            self.add_file_bytes(&name, &data)?;
         }
         Ok(())
     }
 
-    pub fn add_file_reader(&mut self, rel_path: &str, mut reader: impl Read) -> Result<(), RpgtlError> {
+    pub fn add_file_reader(&mut self, rel_path: &str, reader: impl Read) -> Result<(), RpgtlError> {
+        const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
+        reader
+            .take(MAX_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_JSON_BYTES {
+            self.broken.push(rel_path.to_string());
+            return Ok(());
+        }
         self.add_file_bytes(rel_path, &buf)
     }
 
@@ -1973,13 +2563,16 @@ impl ImportSession {
         let mut plugins_seen = false;
         let mut param_note = String::new();
         if !self.lang_file {
-            if let Some(ref raw) = self.plugins_raw.clone() {
-                msg_plugins = detect_message_plugins(raw);
+            if let Some(raw) = self.plugins_raw.take() {
+                msg_plugins = detect_message_plugins(&raw);
                 plugins_seen = true;
                 if !self.allow.param.is_empty() || self.allow.auto {
-                    if let Some(pj) = parse_plugins_js(raw) {
-                        let ppath = self.plugins_path.clone().unwrap_or_else(|| "js/plugins.js".to_string());
-                        self.ingest_json(&ppath, &pj.arr, raw)?;
+                    if let Some(pj) = parse_plugins_js(&raw) {
+                        let ppath = self
+                            .plugins_path
+                            .take()
+                            .unwrap_or_else(|| "js/plugins.js".to_string());
+                        self.ingest_json(&ppath, &pj.arr, &raw)?;
                     } else {
                         param_note = "js/plugins.js tidak bisa dibaca (bukan array JSON murni), parameter plugin dilewati".to_string();
                     }
@@ -1989,17 +2582,13 @@ impl ImportSession {
             }
         }
 
+        self.flush_pending()?;
+
         let engine = if self.lang_file {
             "File bahasa".to_string()
         } else {
-            self.engine_hint.unwrap_or_else(|| {
-                if let Some(ref s) = self.sys_json {
-                    if s.get("advanced").is_some() || s.get("itemCategories").is_some() {
-                        return "MZ".to_string();
-                    }
-                }
-                "MV".to_string()
-            })
+            self.engine_hint
+                .unwrap_or_else(|| if self.sys_is_mz { "MZ" } else { "MV" }.to_string())
         };
 
         let mut gaps_sorted: Vec<(String, GapGroup)> = self.gaps.into_iter().collect();
@@ -2030,16 +2619,18 @@ impl ImportSession {
         };
 
         {
-            let conn = self.storage.conn.lock().unwrap();
-            conn.execute(
+            let mut conn = self.storage.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE projects SET meta_json=?1, updated_at=?2 WHERE id=?3",
                 params![serde_json::to_string(&meta)?, meta.updated_at, self.id],
             )?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO settings(key, value) VALUES('current_project', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![self.id],
             )?;
+            tx.commit()?;
         }
         Ok(meta)
     }

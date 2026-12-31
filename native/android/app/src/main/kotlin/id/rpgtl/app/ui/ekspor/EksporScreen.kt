@@ -23,7 +23,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +31,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.ui.common.CompactButtonPadding
@@ -45,10 +45,10 @@ import id.rpgtl.app.ui.theme.ControlShape
 fun EksporScreen(
     vm: EksporViewModel = viewModel(),
 ) {
-    val state by vm.state.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as RpgtlApp
-    val activePid by app.activeProjectIdFlow.collectAsState()
+    val activePid by app.activeProjectIdFlow.collectAsStateWithLifecycle()
 
     LaunchedEffect(activePid) {
         vm.refresh()

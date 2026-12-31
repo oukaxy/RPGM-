@@ -1,17 +1,52 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 
 use crate::config::{cut_max_for, ui_msg, ProjectConfig, CUT_RATIO, LINE_WARN};
 use crate::vocab::{
-    detect_lang, esc_regex, is_ja, needs_fancy_esc, replace_esc, safe_fancy_replace_all,
-    ESC_FAST_PATTERN, ESC_PATTERN,
+    detect_lang, esc_fast_regex, esc_regex, is_ja, may_have_esc, needs_fancy_esc, replace_esc,
+    safe_fancy_replace_all, ESC_FAST_PATTERN, ESC_PATTERN,
 };
 
 pub trait TextMeasurer: Send + Sync {
     fn measure_px(&self, text: String, font: String, size: f32) -> f32;
+}
+
+/// Per-operation cache wrapping a `TextMeasurer` to eliminate redundant JNI/FFI round-trips
+/// (including `SAMPLE_ID` inside `limit_for` and repeated wrapped-line measurements).
+pub struct CachedTextMeasurer<'a> {
+    inner: &'a dyn TextMeasurer,
+    cache: Mutex<HashMap<(String, String, u32), f32>>,
+}
+
+impl<'a> CachedTextMeasurer<'a> {
+    pub fn new(inner: &'a dyn TextMeasurer) -> Self {
+        Self {
+            inner,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl TextMeasurer for CachedTextMeasurer<'_> {
+    fn measure_px(&self, text: String, font: String, size: f32) -> f32 {
+        let bits = size.to_bits();
+        if let Ok(g) = self.cache.lock() {
+            if let Some(&v) = g.get(&(text.clone(), font.clone(), bits)) {
+                return v;
+            }
+        }
+        let v = self.inner.measure_px(text.clone(), font.clone(), size);
+        if let Ok(mut g) = self.cache.lock() {
+            if g.len() < 4096 {
+                g.insert((text, font, bits), v);
+            }
+        }
+        v
+    }
 }
 
 fn mask_pattern_with(esc_pat: &str) -> String {
@@ -38,7 +73,9 @@ pub fn mask_regex() -> &'static FancyRegex {
 
 fn mask_fast_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(&mask_pattern_with(ESC_FAST_PATTERN)).expect("MASK_FAST regex must compile"))
+    RE.get_or_init(|| {
+        Regex::new(&mask_pattern_with(ESC_FAST_PATTERN)).expect("MASK_FAST regex must compile")
+    })
 }
 
 fn esc_lead_regex() -> &'static FancyRegex {
@@ -73,6 +110,28 @@ fn esc_trail_fast_regex() -> &'static Regex {
     })
 }
 
+#[inline]
+pub fn may_have_mask_token(text: &str) -> bool {
+    text.bytes()
+        .any(|b| matches!(b, b'\\' | b'<' | b'%' | b'{' | b'$' | b'[' | b'&'))
+        || text.contains(['¥', '￥'])
+}
+
+#[inline]
+fn is_nvp_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0] == b'\\'
+        && b[2] == b'['
+        && matches!(b[1], b'N' | b'n' | b'V' | b'v' | b'P' | b'p')
+}
+
+#[inline]
+fn is_icon_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0] == b'\\' && b[2] == b'[' && matches!(b[1], b'I' | b'i')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaskedText {
     pub text: String,
@@ -82,11 +141,7 @@ pub struct MaskedText {
 }
 
 pub fn mask_text(text: &str) -> MaskedText {
-    if !text
-        .bytes()
-        .any(|b| matches!(b, b'\\' | b'<' | b'%' | b'{' | b'$' | b'[' | b'&'))
-        && !text.contains(['¥', '￥'])
-    {
+    if !may_have_mask_token(text) {
         return MaskedText {
             text: text.to_string(),
             tokens: Vec::new(),
@@ -125,9 +180,7 @@ pub fn mask_text(text: &str) -> MaskedText {
             out.push_str(&core[last..m.start()]);
             let idx = tokens.len();
             tokens.push(m.as_str().to_string());
-            out.push('⟦');
-            out.push_str(&idx.to_string());
-            out.push('⟧');
+            let _ = write!(out, "⟦{idx}⟧");
             last = m.end();
         }
         out.push_str(&core[last..]);
@@ -145,9 +198,11 @@ pub fn mask_text(text: &str) -> MaskedText {
             core = &core[m.end()..];
         }
     }
-    if let Ok(Some(m)) = esc_trail_regex().find(core) {
-        if m.end() == core.len() {
-            trail = m.as_str().to_string();
+    // Trim trailing whitespace before matching trail regex to avoid nested \s* backtracking.
+    let trimmed_core = core.trim_end();
+    if let Ok(Some(m)) = esc_trail_regex().find(trimmed_core) {
+        if m.end() == trimmed_core.len() {
+            trail = core[m.start()..].to_string();
             core = &core[..m.start()];
         }
     }
@@ -165,9 +220,7 @@ pub fn mask_text(text: &str) -> MaskedText {
         out.push_str(&core[last..m.start()]);
         let idx = tokens.len();
         tokens.push(m.as_str().to_string());
-        out.push('⟦');
-        out.push_str(&idx.to_string());
-        out.push('⟧');
+        let _ = write!(out, "⟦{idx}⟧");
         last = m.end();
         if last >= core.len() {
             break;
@@ -184,6 +237,9 @@ pub fn mask_text(text: &str) -> MaskedText {
 }
 
 pub fn unmask_text(text: &str, tokens: &[String]) -> (bool, String) {
+    if !text.contains('⟦') {
+        return (tokens.is_empty(), text.to_string());
+    }
     static TOK_RE: OnceLock<Regex> = OnceLock::new();
     let mut seen = vec![0usize; tokens.len()];
     let mut ok = true;
@@ -208,10 +264,20 @@ pub fn unmask_text(text: &str, tokens: &[String]) -> (bool, String) {
 
 pub fn unmask_full(text: &str, masked: &MaskedText) -> (bool, String) {
     let (ok, core) = unmask_text(text, &masked.tokens);
-    (ok, format!("{}{}{}", masked.lead, core, masked.trail))
+    let mut out = String::with_capacity(masked.lead.len() + core.len() + masked.trail.len());
+    out.push_str(&masked.lead);
+    out.push_str(&core);
+    out.push_str(&masked.trail);
+    (ok, out)
 }
 
 pub fn kw_lost(orig: &str, tr: &str) -> bool {
+    if !orig
+        .bytes()
+        .any(|b| matches!(b, b'=' | b'<' | b'>' | b'&' | b'|' | b'(' | b'!' | b'$' | b'@'))
+    {
+        return false;
+    }
     static CODEY: OnceLock<Regex> = OnceLock::new();
     static CODE_WORDS: OnceLock<Regex> = OnceLock::new();
     let codey = CODEY.get_or_init(|| {
@@ -236,29 +302,45 @@ pub fn kw_lost(orig: &str, tr: &str) -> bool {
 }
 
 fn ja_angle_match(s: &str) -> bool {
+    if !s.contains('<') {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"<[^<>\n]*[\u{3000}-\u{9fff}\u{ff00}-\u{ffef}][^<>\n]*>").unwrap())
         .is_match(s)
 }
 
 fn is_angle_tag(s: &str) -> bool {
+    if !s.starts_with('<') {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^</?[A-Za-z][^<>]*>$").unwrap())
         .is_match(s)
 }
 
 pub fn code_problem(masked_orig: &str, masked_tr: &str) -> Option<&'static str> {
-    let ign = ja_angle_match(masked_orig);
-    let re = mask_regex();
-    let mut pos = 0;
-    while let Ok(Some(m)) = re.find_from_pos(masked_tr, pos) {
-        let tok = m.as_str();
-        if !(ign && is_angle_tag(tok)) {
-            return Some(ui_msg::CODE_ADDED);
-        }
-        pos = m.end();
-        if pos >= masked_tr.len() {
-            break;
+    if may_have_mask_token(masked_tr) {
+        let ign = ja_angle_match(masked_orig);
+        if !needs_fancy_esc(masked_tr) {
+            for m in mask_fast_regex().find_iter(masked_tr) {
+                if !(ign && is_angle_tag(m.as_str())) {
+                    return Some(ui_msg::CODE_ADDED);
+                }
+            }
+        } else {
+            let re = mask_regex();
+            let mut pos = 0;
+            while let Ok(Some(m)) = re.find_from_pos(masked_tr, pos) {
+                let tok = m.as_str();
+                if !(ign && is_angle_tag(tok)) {
+                    return Some(ui_msg::CODE_ADDED);
+                }
+                pos = m.end();
+                if pos >= masked_tr.len() {
+                    break;
+                }
+            }
         }
     }
     if kw_lost(masked_orig, masked_tr) {
@@ -268,86 +350,141 @@ pub fn code_problem(masked_orig: &str, masked_tr: &str) -> Option<&'static str> 
     }
 }
 
-pub fn code_diff(original: &str, translation: &str, status: &str) -> bool {
-    let t = translation.trim();
-    if t.is_empty() || status == "skipped" || status == "pending" {
-        return false;
+fn collect_mask_tokens<'a>(x: &'a str, ign: bool, out: &mut Vec<&'a str>) {
+    out.clear();
+    if !may_have_mask_token(x) {
+        return;
     }
-    let ign = ja_angle_match(original);
-    let sig = |x: &str| {
-        let mut toks = Vec::new();
+    if !needs_fancy_esc(x) {
+        for m in mask_fast_regex().find_iter(x) {
+            let s = m.as_str();
+            if !(ign && is_angle_tag(s)) {
+                out.push(s);
+            }
+        }
+    } else {
         let re = mask_regex();
         let mut pos = 0;
         while let Ok(Some(m)) = re.find_from_pos(x, pos) {
             let s = m.as_str();
             if !(ign && is_angle_tag(s)) {
-                toks.push(s.to_string());
+                out.push(s);
             }
             pos = m.end();
             if pos >= x.len() {
                 break;
             }
         }
-        toks.sort();
-        toks.join("\u{0001}")
-    };
-    sig(original) != sig(t) || kw_lost(&strip_escapes(original), &strip_escapes(t))
+    }
+    out.sort_unstable();
+}
+
+pub fn code_diff(original: &str, translation: &str, status: &str) -> bool {
+    let t = translation.trim();
+    if t.is_empty() || status == "skipped" || status == "pending" {
+        return false;
+    }
+    let ign = ja_angle_match(original);
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    collect_mask_tokens(original, ign, &mut a);
+    collect_mask_tokens(t, ign, &mut b);
+    if a != b {
+        return true;
+    }
+    kw_lost(&strip_escapes(original), &strip_escapes(t))
 }
 
 pub fn strip_escapes(s: &str) -> String {
     replace_esc(s, "")
 }
 
+#[inline]
+fn raw_vis_width(s: &str) -> usize {
+    let mut w = 0usize;
+    for c in s.chars() {
+        w += if (c as u32) >= 0x2e80 { 2 } else { 1 };
+    }
+    w
+}
+
 pub fn vis_width(line: &str) -> usize {
-    static NVP: OnceLock<Regex> = OnceLock::new();
-    static ICON: OnceLock<Regex> = OnceLock::new();
-    let nvp = NVP.get_or_init(|| Regex::new(r"^\\[NnVvPp]\[").unwrap());
-    let icon = ICON.get_or_init(|| Regex::new(r"^\\[Ii]\[").unwrap());
-    let re = esc_regex();
-    let mut sub = String::with_capacity(line.len());
-    let mut last = 0;
-    while let Ok(Some(m)) = re.find_from_pos(line, last) {
-        sub.push_str(&line[last..m.start()]);
-        let s = m.as_str();
-        if nvp.is_match(s) {
-            sub.push_str("0000");
-        } else if icon.is_match(s) {
-            sub.push_str("00");
+    if !may_have_esc(line) {
+        return raw_vis_width(line);
+    }
+    let mut width = 0usize;
+    let mut last = 0usize;
+    if !needs_fancy_esc(line) {
+        for m in esc_fast_regex().find_iter(line) {
+            width += raw_vis_width(&line[last..m.start()]);
+            let s = m.as_str();
+            if is_nvp_prefix(s) {
+                width += 4;
+            } else if is_icon_prefix(s) {
+                width += 2;
+            }
+            last = m.end();
         }
-        last = m.end();
-        if last >= line.len() {
-            break;
+    } else {
+        let re = esc_regex();
+        while let Ok(Some(m)) = re.find_from_pos(line, last) {
+            width += raw_vis_width(&line[last..m.start()]);
+            let s = m.as_str();
+            if is_nvp_prefix(s) {
+                width += 4;
+            } else if is_icon_prefix(s) {
+                width += 2;
+            }
+            last = m.end();
+            if last >= line.len() {
+                break;
+            }
         }
     }
-    sub.push_str(&line[last..]);
-    sub.chars().map(|c| if (c as u32) >= 0x2e80 { 2 } else { 1 }).sum()
+    width + raw_vis_width(&line[last..])
 }
 
 pub fn measure_line_px(line: &str, measurer: &dyn TextMeasurer, font: &str, size: f32) -> f64 {
-    static NVP: OnceLock<Regex> = OnceLock::new();
-    static ICON: OnceLock<Regex> = OnceLock::new();
-    let nvp = NVP.get_or_init(|| Regex::new(r"^\\[NnVvPp]\[").unwrap());
-    let icon = ICON.get_or_init(|| Regex::new(r"^\\[Ii]\[").unwrap());
-    let re = esc_regex();
+    let f = if font.trim().is_empty() {
+        "Arial"
+    } else {
+        font.trim()
+    };
+    let px = size.max(8.0);
+    if !may_have_esc(line) {
+        return measurer.measure_px(line.to_string(), f.to_string(), px) as f64;
+    }
     let mut icons = 0usize;
     let mut sub = String::with_capacity(line.len());
-    let mut last = 0;
-    while let Ok(Some(m)) = re.find_from_pos(line, last) {
-        sub.push_str(&line[last..m.start()]);
-        let s = m.as_str();
-        if icon.is_match(s) {
-            icons += 1;
-        } else if nvp.is_match(s) {
-            sub.push_str("0000");
+    let mut last = 0usize;
+    if !needs_fancy_esc(line) {
+        for m in esc_fast_regex().find_iter(line) {
+            sub.push_str(&line[last..m.start()]);
+            let s = m.as_str();
+            if is_icon_prefix(s) {
+                icons += 1;
+            } else if is_nvp_prefix(s) {
+                sub.push_str("0000");
+            }
+            last = m.end();
         }
-        last = m.end();
-        if last >= line.len() {
-            break;
+    } else {
+        let re = esc_regex();
+        while let Ok(Some(m)) = re.find_from_pos(line, last) {
+            sub.push_str(&line[last..m.start()]);
+            let s = m.as_str();
+            if is_icon_prefix(s) {
+                icons += 1;
+            } else if is_nvp_prefix(s) {
+                sub.push_str("0000");
+            }
+            last = m.end();
+            if last >= line.len() {
+                break;
+            }
         }
     }
     sub.push_str(&line[last..]);
-    let f = if font.trim().is_empty() { "Arial" } else { font.trim() };
-    let px = size.max(8.0);
     measurer.measure_px(sub, f.to_string(), px) as f64 + (icons as f64) * 36.0
 }
 
@@ -367,43 +504,72 @@ pub struct LineLimit {
 
 const SAMPLE_ID: &str = "Saya tidak tahu apa yang harus dilakukan terhadap hal itu, kata dia.";
 
+/// Split on whitespace outside `<...>` tags without invoking FancyRegex.
+fn split_words_outside_tags(joined: &str) -> Vec<&str> {
+    if !joined.contains('<') {
+        return joined.split_whitespace().collect();
+    }
+    let mut words = Vec::new();
+    let bytes = joined.as_bytes();
+    let mut start = 0usize;
+    let mut in_tag = false;
+    let mut i = 0usize;
+    while i < joined.len() {
+        let ch = joined[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        if ch == '<' {
+            // Check whether a closing '>' follows without another '<'.
+            if let Some(gt) = bytes[next..].iter().position(|&b| b == b'>' || b == b'<') {
+                if bytes[next + gt] == b'>' {
+                    in_tag = true;
+                }
+            }
+        } else if ch == '>' && in_tag {
+            in_tag = false;
+        } else if ch.is_whitespace() && !in_tag {
+            if start < i {
+                words.push(&joined[start..i]);
+            }
+            start = next;
+        }
+        i = next;
+    }
+    if start < joined.len() {
+        words.push(&joined[start..]);
+    }
+    words
+}
+
 pub fn wrap_lines(text: &str, width: f64, measure: &dyn Fn(&str) -> f64) -> Option<Vec<String>> {
-    static SPLIT_WS: OnceLock<FancyRegex> = OnceLock::new();
     let trimmed = text.trim_matches('\n');
-    let lines: Vec<&str> = trimmed.split('\n').collect();
-    if width <= 0.0 || lines.iter().all(|l| measure(l) <= width) {
+    if width <= 0.0 || trimmed.split('\n').all(|l| measure(l) <= width) {
         return None;
     }
-    let joined = lines.join(" ");
-    let split_re = SPLIT_WS.get_or_init(|| FancyRegex::new(r"\s+(?![^<>]*>)").unwrap());
-    let mut words = Vec::new();
-    let mut last = 0;
-    while let Ok(Some(m)) = split_re.find_from_pos(&joined, last) {
-        let seg = &joined[last..m.start()];
-        if !seg.is_empty() {
-            words.push(seg);
-        }
-        last = m.end();
-        if last >= joined.len() {
-            break;
-        }
-    }
-    if last < joined.len() {
-        words.push(&joined[last..]);
-    }
+    let joined = if trimmed.contains('\n') {
+        std::borrow::Cow::Owned(trimmed.replace('\n', " "))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let words = split_words_outside_tags(&joined);
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut cand = String::new();
     for w in words {
-        let cand = if cur.is_empty() {
-            w.to_string()
+        if cur.is_empty() {
+            cur.push_str(w);
+            continue;
+        }
+        cand.clear();
+        cand.reserve(cur.len() + 1 + w.len());
+        cand.push_str(&cur);
+        cand.push(' ');
+        cand.push_str(w);
+        if measure(&cand) > width {
+            out.push(std::mem::take(&mut cur));
+            cur.push_str(w);
         } else {
-            format!("{cur} {w}")
-        };
-        if !cur.is_empty() && measure(&cand) > width {
-            out.push(cur);
-            cur = w.to_string();
-        } else {
-            cur = cand;
+            cur.push(' ');
+            cur.push_str(w);
         }
     }
     if !cur.is_empty() {
@@ -443,15 +609,60 @@ pub fn split_pages(lines: &[String], rows: usize) -> Vec<Vec<String>> {
     out
 }
 
-fn path_last_key(path_json: &str) -> String {
+/// Extract the final element of a JSON array path without allocating a full AST.
+fn path_last_key(path_json: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = path_json.trim_end();
+    if let Some(inner) = trimmed.strip_suffix(']') {
+        let inner = inner.trim_end();
+        if let Some(without_q) = inner.strip_suffix('"') {
+            let mut escaped = false;
+            let bytes = without_q.as_bytes();
+            let mut i = bytes.len();
+            while i > 0 {
+                i -= 1;
+                if bytes[i] == b'"' {
+                    let mut bs = 0usize;
+                    let mut j = i;
+                    while j > 0 && bytes[j - 1] == b'\\' {
+                        bs += 1;
+                        j -= 1;
+                    }
+                    if bs % 2 == 0 {
+                        let raw = &without_q[i + 1..];
+                        if !escaped {
+                            return std::borrow::Cow::Borrowed(raw);
+                        }
+                        if let Ok(s) = serde_json::from_str::<String>(&without_q[i..].to_string().chars().chain(std::iter::once('"')).collect::<String>()) {
+                            return std::borrow::Cow::Owned(s);
+                        }
+                        return std::borrow::Cow::Borrowed(raw);
+                    }
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                }
+            }
+        }
+        if let Some(pos) = inner.rfind([',', '[']) {
+            let tok = inner[pos + 1..].trim();
+            if !tok.is_empty() {
+                return std::borrow::Cow::Borrowed(tok);
+            }
+        }
+    }
     serde_json::from_str::<Vec<serde_json::Value>>(path_json)
         .ok()
         .and_then(|arr| arr.last().cloned())
         .map(|v| match v {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
+            serde_json::Value::String(s) => std::borrow::Cow::Owned(s),
+            other => std::borrow::Cow::Owned(other.to_string()),
         })
         .unwrap_or_default()
+}
+
+#[inline]
+fn is_message_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    b.len() == 8 && &b[..7] == b"message" && b[7].is_ascii_digit()
 }
 
 pub fn limit_for(
@@ -463,22 +674,24 @@ pub fn limit_for(
     measurer: Option<&dyn TextMeasurer>,
 ) -> Option<LineLimit> {
     let rows = cfg.wrap_rows.max(1) as usize;
-    let (px, width, face) = if cfg.wrap_px && measurer.is_some() && (cfg.wrap_box > 0.0 || cfg.wrap_box_face > 0.0) {
-        (true, cfg.wrap_box.max(0.0), cfg.wrap_box_face.max(0.0))
-    } else {
-        (false, cfg.wrap_width as f64, cfg.wrap_face as f64)
-    };
-
-    let key = path_last_key(path_json);
-    static MSG_KEY: OnceLock<Regex> = OnceLock::new();
-    let msg_re = MSG_KEY.get_or_init(|| Regex::new(r"^message\d$").unwrap());
+    let (px, width, face) =
+        if cfg.wrap_px && measurer.is_some() && (cfg.wrap_box > 0.0 || cfg.wrap_box_face > 0.0) {
+            (true, cfg.wrap_box.max(0.0), cfg.wrap_box_face.max(0.0))
+        } else {
+            (false, cfg.wrap_width as f64, cfg.wrap_face as f64)
+        };
 
     let (box_w, lines, wrap, page) = if kind == "block" && category == "dialog" {
         (if has_face { face } else { width }, rows, true, true)
-    } else if kind == "field" && category != "plugin" && (key == "description" || key == "profile") {
-        (width, 2, true, false)
-    } else if kind == "field" && category != "plugin" && msg_re.is_match(&key) {
-        (width, 1, false, false)
+    } else if kind == "field" && category != "plugin" {
+        let key = path_last_key(path_json);
+        if key == "description" || key == "profile" {
+            (width, 2, true, false)
+        } else if is_message_key(&key) {
+            (width, 1, false, false)
+        } else {
+            return None;
+        }
     } else {
         return None;
     };
@@ -510,6 +723,15 @@ pub fn limit_for(
     })
 }
 
+#[inline]
+fn vis_width_flat_trimmed(s: &str) -> usize {
+    let trimmed = s.trim();
+    if !trimmed.contains('\n') {
+        return vis_width(trimmed);
+    }
+    vis_width(&trimmed.replace('\n', " "))
+}
+
 pub fn cut_risk(
     kind: &str,
     category: &str,
@@ -525,45 +747,55 @@ pub fn cut_risk(
         return None;
     }
     if let Some(lim) = limit_for(kind, category, path_json, has_face, cfg, measurer) {
-        let font = cfg.wrap_font.clone();
+        let font = cfg.wrap_font.as_str();
         let fsize = cfg.wrap_font_size as f32;
         let measure_fn = |l: &str| -> f64 {
             if lim.px {
-                measure_line_px(l, measurer.unwrap(), &font, fsize)
+                measure_line_px(l, measurer.unwrap(), font, fsize)
             } else {
                 vis_width(l) as f64
             }
         };
-        let mut lines: Vec<String> = translation
-            .trim_matches('\n')
-            .split('\n')
-            .map(str::to_string)
-            .collect();
-        if lim.wrap {
-            if let Some(w) = wrap_lines(translation, lim.box_w, &measure_fn) {
-                lines = w;
+        let wrapped = if lim.wrap {
+            wrap_lines(translation, lim.box_w, &measure_fn)
+        } else {
+            None
+        };
+        let (line_count, max_w) = if let Some(ref wlines) = wrapped {
+            let max_w = wlines.iter().map(|l| measure_fn(l)).fold(0.0_f64, f64::max);
+            (wlines.len(), max_w)
+        } else {
+            let mut cnt = 0usize;
+            let mut max_w = 0.0_f64;
+            for l in translation.trim_matches('\n').split('\n') {
+                cnt += 1;
+                max_w = max_w.max(measure_fn(l));
             }
+            (cnt, max_w)
+        };
+        if !lim.page && line_count > lim.lines {
+            return Some(format!("{line_count} baris (maks {})", lim.lines));
         }
-        if !lim.page && lines.len() > lim.lines {
-            return Some(format!("{} baris (maks {})", lines.len(), lim.lines));
-        }
-        let w = lines
-            .iter()
-            .map(|l| measure_fn(l))
-            .fold(0.0_f64, f64::max);
-        if w > lim.box_w {
+        if max_w > lim.box_w {
             return if lim.px {
-                Some(format!("baris {}px (maks {}px)", w.round() as i64, lim.box_w as i64))
+                Some(format!(
+                    "baris {}px (maks {}px)",
+                    max_w.round() as i64,
+                    lim.box_w as i64
+                ))
             } else {
-                Some(format!("baris {} (maks {})", w as i64, lim.box_w as i64))
+                Some(format!(
+                    "baris {} (maks {})",
+                    max_w as i64, lim.box_w as i64
+                ))
             };
         }
         return None;
     }
 
     let max = cut_max_for(category)?;
-    let tw = vis_width(translation.replace('\n', " ").trim());
-    let ow = vis_width(original.replace('\n', " ").trim());
+    let tw = vis_width_flat_trimmed(translation);
+    let ow = vis_width_flat_trimmed(original);
     if tw > max && tw > ow {
         return Some(format!("lebar {tw} (asli {ow})"));
     }
@@ -580,7 +812,7 @@ pub fn label_limit(kind: &str, category: &str, original: &str, cfg: &ProjectConf
     let Some(max) = cut_max_for(category) else {
         return 0;
     };
-    let ow = vis_width(original.replace('\n', " ").trim());
+    let ow = vis_width_flat_trimmed(original);
     let mut lim = max.max(ow);
     if ow > 0 {
         lim = lim.min(((ow as f64) * CUT_RATIO).floor().max(9.0) as usize);
@@ -601,27 +833,35 @@ pub fn is_translatable(s: &str, src: &str) -> bool {
 }
 
 pub fn key_only(s: &str) -> bool {
-    static PH: OnceLock<Regex> = OnceLock::new();
-    static PUNCT: OnceLock<Regex> = OnceLock::new();
-    static LETTER: OnceLock<Regex> = OnceLock::new();
-    if !PH.get_or_init(|| Regex::new(r"#\{|\$\{|\{\{").unwrap()).is_match(s) {
+    if !s.contains("#{") && !s.contains("${") && !s.contains("{{") {
         return false;
     }
     let no_esc = replace_esc(s, "");
-    let rest = PUNCT
-        .get_or_init(|| Regex::new(r#"[\s\[\]()<>{}|.,:;!?'"_\-~*/\\]+"#).unwrap())
-        .replace_all(&no_esc, "");
-    LETTER
-        .get_or_init(|| Regex::new(r"\p{L}").unwrap())
-        .find_iter(&rest)
-        .count()
-        <= 1
+    let mut letters = 0usize;
+    for ch in no_esc.chars() {
+        if ch.is_alphabetic() {
+            letters += 1;
+            if letters > 1 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn kanji_digit(c: char) -> Option<i64> {
     Some(match c {
-        '一' => 1, '二' => 2, '两' => 2, '兩' => 2, '三' => 3, '四' => 4, '五' => 5,
-        '六' => 6, '七' => 7, '八' => 8, '九' => 9,
+        '一' => 1,
+        '二' => 2,
+        '两' => 2,
+        '兩' => 2,
+        '三' => 3,
+        '四' => 4,
+        '五' => 5,
+        '六' => 6,
+        '七' => 7,
+        '八' => 8,
+        '九' => 9,
         _ => return None,
     })
 }
@@ -655,14 +895,40 @@ fn num_unit_mult(unit: &str) -> f64 {
         "千" => 1e3,
         "百" => 100.0,
         "割" => 10.0,
-        _ => match unit.to_lowercase().as_str() {
-            "ribu" | "rb" | "k" | "thousand" => 1e3,
-            "ratus" => 100.0,
-            "juta" | "jt" | "million" => 1e6,
-            "miliar" | "billion" => 1e9,
-            _ => 1.0,
-        },
+        _ if unit.eq_ignore_ascii_case("ribu")
+            || unit.eq_ignore_ascii_case("rb")
+            || unit.eq_ignore_ascii_case("k")
+            || unit.eq_ignore_ascii_case("thousand") =>
+        {
+            1e3
+        }
+        _ if unit.eq_ignore_ascii_case("ratus") => 100.0,
+        _ if unit.eq_ignore_ascii_case("juta")
+            || unit.eq_ignore_ascii_case("jt")
+            || unit.eq_ignore_ascii_case("million") =>
+        {
+            1e6
+        }
+        _ if unit.eq_ignore_ascii_case("miliar") || unit.eq_ignore_ascii_case("billion") => 1e9,
+        _ => 1.0,
     }
+}
+
+#[inline]
+fn has_kanji_digit_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '一' | '二' | '两' | '兩' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'))
+}
+
+#[inline]
+fn has_any_digit_or_kanji(s: &str, kanji: bool) -> bool {
+    if s.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if s.chars().any(|c| ('０'..='９').contains(&c)) {
+        return true;
+    }
+    kanji && has_kanji_digit_char(s)
 }
 
 fn replace_kanji_with_re(input: &str, re: &FancyRegex) -> String {
@@ -672,7 +938,7 @@ fn replace_kanji_with_re(input: &str, re: &FancyRegex) -> String {
         let m = cap.get(0).unwrap();
         out.push_str(&input[last..m.start()]);
         if let Some(v) = kanji_num(m.as_str()) {
-            out.push_str(&v.to_string());
+            let _ = write!(out, "{v}");
         } else {
             out.push_str(m.as_str());
         }
@@ -686,6 +952,9 @@ fn replace_kanji_with_re(input: &str, re: &FancyRegex) -> String {
 }
 
 fn num_vals(x: &str, kanji: bool) -> Vec<String> {
+    if !has_any_digit_or_kanji(x, kanji) {
+        return Vec::new();
+    }
     static TOK: OnceLock<Regex> = OnceLock::new();
     static KANJI_UNIT: OnceLock<FancyRegex> = OnceLock::new();
     static KANJI_CTR: OnceLock<FancyRegex> = OnceLock::new();
@@ -694,9 +963,17 @@ fn num_vals(x: &str, kanji: bool) -> Vec<String> {
     static MAN_COMB: OnceLock<FancyRegex> = OnceLock::new();
     static NUM_RE: OnceLock<FancyRegex> = OnceLock::new();
 
-    let mut t0 = TOK.get_or_init(|| Regex::new(r"⟦\d+⟧").unwrap()).replace_all(x, " ").into_owned();
-    t0 = replace_esc(&t0, " ");
-    if kanji {
+    let mut t0 = if x.contains('⟦') {
+        TOK.get_or_init(|| Regex::new(r"⟦\d+⟧").unwrap())
+            .replace_all(x, " ")
+            .into_owned()
+    } else {
+        x.to_string()
+    };
+    if may_have_esc(&t0) {
+        t0 = replace_esc(&t0, " ");
+    }
+    if kanji && has_kanji_digit_char(&t0) {
         let re_unit = KANJI_UNIT.get_or_init(|| {
             FancyRegex::new(r"([一二两兩三四五六七八九十]{1,3})(?=万|萬|億|千|百|割)").unwrap()
         });
@@ -710,41 +987,58 @@ fn num_vals(x: &str, kanji: bool) -> Vec<String> {
         t0 = replace_kanji_with_re(&t0, re_ctr);
     }
 
-    let fullwidth_norm: String = t0
-        .chars()
-        .map(|c| {
-            if ('０'..='９').contains(&c) {
-                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect();
-    let t = safe_fancy_replace_all(
-        THOUS.get_or_init(|| FancyRegex::new(r"(\d)[.,](?=\d{3}(?!\d))").unwrap()),
-        &fullwidth_norm,
-        "$1",
-    );
-    let t = safe_fancy_replace_all(
-        DEC_COMMA.get_or_init(|| FancyRegex::new(r"(\d),(\d{1,2})(?!\d)").unwrap()),
-        &t,
-        "$1.$2",
-    );
-    let man_re = MAN_COMB.get_or_init(|| FancyRegex::new(r"(\d+)万(\d{1,4})(?!\d)").unwrap());
-    let mut t_man = String::with_capacity(t.len());
-    let mut last = 0;
-    while let Ok(Some(cap)) = man_re.captures_from_pos(&t, last) {
-        let m = cap.get(0).unwrap();
-        t_man.push_str(&t[last..m.start()]);
-        let a: i64 = cap[1].parse().unwrap_or(0);
-        let b: i64 = cap[2].parse().unwrap_or(0);
-        t_man.push_str(&(a * 10000 + b).to_string());
-        last = m.end();
-        if last >= t.len() {
-            break;
-        }
+    let fullwidth_norm: std::borrow::Cow<'_, str> = if t0.chars().any(|c| ('０'..='９').contains(&c)) {
+        std::borrow::Cow::Owned(
+            t0.chars()
+                .map(|c| {
+                    if ('０'..='９').contains(&c) {
+                        char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(&t0)
+    };
+    if !fullwidth_norm.bytes().any(|b| b.is_ascii_digit()) {
+        return Vec::new();
     }
-    t_man.push_str(&t[last..]);
+    let t1 = if fullwidth_norm.contains('.') || fullwidth_norm.contains(',') {
+        let a = safe_fancy_replace_all(
+            THOUS.get_or_init(|| FancyRegex::new(r"(\d)[.,](?=\d{3}(?!\d))").unwrap()),
+            &fullwidth_norm,
+            "$1",
+        );
+        std::borrow::Cow::Owned(safe_fancy_replace_all(
+            DEC_COMMA.get_or_init(|| FancyRegex::new(r"(\d),(\d{1,2})(?!\d)").unwrap()),
+            &a,
+            "$1.$2",
+        ))
+    } else {
+        fullwidth_norm
+    };
+    let t_man: std::borrow::Cow<'_, str> = if t1.contains('万') {
+        let man_re = MAN_COMB.get_or_init(|| FancyRegex::new(r"(\d+)万(\d{1,4})(?!\d)").unwrap());
+        let mut s = String::with_capacity(t1.len());
+        let mut last = 0;
+        while let Ok(Some(cap)) = man_re.captures_from_pos(&t1, last) {
+            let m = cap.get(0).unwrap();
+            s.push_str(&t1[last..m.start()]);
+            let a: i64 = cap[1].parse().unwrap_or(0);
+            let b: i64 = cap[2].parse().unwrap_or(0);
+            let _ = write!(s, "{}", a * 10000 + b);
+            last = m.end();
+            if last >= t1.len() {
+                break;
+            }
+        }
+        s.push_str(&t1[last..]);
+        std::borrow::Cow::Owned(s)
+    } else {
+        t1
+    };
 
     let num_re = NUM_RE.get_or_init(|| {
         FancyRegex::new(r"(?i)(\d+(?:\.\d+)?)(?:\s*(?:(万|萬|億|千|百|割)|(ribu|rb|k|thousand|ratus|juta|jt|million|miliar|billion)(?![A-Za-z])))?").unwrap()
@@ -776,34 +1070,80 @@ fn num_vals(x: &str, kanji: bool) -> Vec<String> {
 
 fn num_word_value(w: &str) -> Option<&'static str> {
     Some(match w {
-        "one" => "1", "two" => "2", "three" => "3", "four" => "4", "five" => "5",
-        "six" => "6", "seven" => "7", "eight" => "8", "nine" => "9", "ten" => "10",
-        "eleven" => "11", "twelve" => "12", "twenty" => "20", "thirty" => "30",
-        "forty" => "40", "fifty" => "50", "hundred" => "100",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        "ten" => "10",
+        "eleven" => "11",
+        "twelve" => "12",
+        "twenty" => "20",
+        "thirty" => "30",
+        "forty" => "40",
+        "fifty" => "50",
+        "hundred" => "100",
         _ => return None,
     })
 }
 
 pub fn num_diff(orig: &str, t: &str) -> bool {
     static NUM_WORD_RE: OnceLock<Regex> = OnceLock::new();
-    let mut a = num_vals(orig, false);
-    let mut b = num_vals(t, false);
+    let a = num_vals(orig, false);
+    let b = num_vals(t, false);
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    let cnt = |arr: &[String], d: &str| arr.iter().filter(|x| x.as_str() == d).count();
-    let mut soft = num_vals(orig, true);
+    let mut ca: HashMap<&str, usize> = HashMap::with_capacity(a.len());
+    let mut cb: HashMap<String, usize> = HashMap::with_capacity(b.len());
     for d in &a {
-        if let Some(i) = soft.iter().position(|x| x == d) {
-            soft.remove(i);
-        }
+        *ca.entry(d.as_str()).or_insert(0) += 1;
     }
-    for d in &soft {
-        if cnt(&b, d) > cnt(&a, d) {
-            if let Some(i) = b.iter().position(|x| x == d) {
-                b.remove(i);
+    for d in b {
+        *cb.entry(d).or_insert(0) += 1;
+    }
+    let maps_eq = |ca: &HashMap<&str, usize>, cb: &HashMap<String, usize>| -> bool {
+        ca.len() == cb.len()
+            && ca.iter().all(|(k, &v)| cb.get(*k).copied().unwrap_or(0) == v)
+    };
+    if maps_eq(&ca, &cb) {
+        return false;
+    }
+    if has_kanji_digit_char(orig) {
+        let soft = num_vals(orig, true);
+        let mut extra_soft: HashMap<String, usize> = HashMap::new();
+        for d in soft {
+            *extra_soft.entry(d).or_insert(0) += 1;
+        }
+        for (k, &v) in &ca {
+            if let Some(sv) = extra_soft.get_mut(*k) {
+                if *sv <= v {
+                    extra_soft.remove(*k);
+                } else {
+                    *sv -= v;
+                }
             }
         }
+        for (d, n) in extra_soft {
+            for _ in 0..n {
+                let b_cnt = cb.get(d.as_str()).copied().unwrap_or(0);
+                let a_cnt = ca.get(d.as_str()).copied().unwrap_or(0);
+                if b_cnt > a_cnt {
+                    if b_cnt == 1 {
+                        cb.remove(d.as_str());
+                    } else if let Some(slot) = cb.get_mut(d.as_str()) {
+                        *slot -= 1;
+                    }
+                }
+            }
+        }
+    }
+    if maps_eq(&ca, &cb) {
+        return false;
     }
     let low = orig.to_lowercase();
     for m in NUM_WORD_RE
@@ -813,34 +1153,46 @@ pub fn num_diff(orig: &str, t: &str) -> bool {
         .find_iter(&low)
     {
         if let Some(d) = num_word_value(m.as_str()) {
-            if cnt(&b, d) > cnt(&a, d) {
-                if let Some(i) = b.iter().position(|x| x == d) {
-                    b.remove(i);
+            let b_cnt = cb.get(d).copied().unwrap_or(0);
+            let a_cnt = ca.get(d).copied().unwrap_or(0);
+            if b_cnt > a_cnt {
+                if b_cnt == 1 {
+                    cb.remove(d);
+                } else if let Some(slot) = cb.get_mut(d) {
+                    *slot -= 1;
                 }
             }
         }
     }
-    a.sort();
-    b.sort();
-    a != b
+    !maps_eq(&ca, &cb)
 }
 
 pub fn len_off(t: &str, orig: &str) -> bool {
     static TOK: OnceLock<Regex> = OnceLock::new();
     static WS: OnceLock<Regex> = OnceLock::new();
-    let tok = TOK.get_or_init(|| Regex::new(r"⟦\d+⟧").unwrap());
-    let ws = WS.get_or_init(|| Regex::new(r"\s+").unwrap());
-    let strip = |x: &str| {
-        let s = tok.replace_all(x, "");
-        let s = replace_esc(&s, " ");
-        ws.replace_all(&s, " ").trim().to_string()
+    let strip = |x: &str| -> String {
+        let s = if x.contains('⟦') {
+            TOK.get_or_init(|| Regex::new(r"⟦\d+⟧").unwrap())
+                .replace_all(x, "")
+        } else {
+            std::borrow::Cow::Borrowed(x)
+        };
+        let s = if may_have_esc(&s) {
+            std::borrow::Cow::Owned(replace_esc(&s, " "))
+        } else {
+            s
+        };
+        WS.get_or_init(|| Regex::new(r"\s+").unwrap())
+            .replace_all(&s, " ")
+            .trim()
+            .to_string()
     };
     let a = strip(orig);
-    let b = strip(t);
     let a_len = a.chars().count();
     if is_ja(&a) || a_len < 40 {
         return false;
     }
+    let b = strip(t);
     let b_len = b.chars().count() as f64;
     let al = a_len as f64;
     b_len < al * 0.3 || b_len > al * 3.5

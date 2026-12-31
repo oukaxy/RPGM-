@@ -37,10 +37,6 @@ class TranslateViewModel(application: Application) : AndroidViewModel(applicatio
     val state: StateFlow<TranslateUiState> = _state.asStateFlow()
     private var estimateJob: Job? = null
 
-    init {
-        refresh()
-    }
-
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {

@@ -3,7 +3,6 @@ package id.rpgtl.app
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.os.Build
 import id.rpgtl.app.data.KeyLoadResult
 import id.rpgtl.app.data.KeyVault
 import id.rpgtl.app.data.PrefsStore
@@ -11,12 +10,19 @@ import id.rpgtl.app.data.SafHelper
 import id.rpgtl.app.service.AndroidTextMeasurer
 import id.rpgtl.app.service.EngineJobLauncher
 import id.rpgtl.app.service.TranslationCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import uniffi.rpgtl_core.RpgtlEngine
 import uniffi.rpgtl_core.RpgtlException
 import java.io.File
 
 class RpgtlApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var engine: RpgtlEngine
         private set
@@ -31,11 +37,18 @@ class RpgtlApp : Application() {
     lateinit var coordinator: TranslationCoordinator
         private set
 
+    private val _isReadyFlow = MutableStateFlow(false)
+    val isReadyFlow = _isReadyFlow.asStateFlow()
+    private val _initErrorFlow = MutableStateFlow<String?>(null)
+    val initErrorFlow = _initErrorFlow.asStateFlow()
+
     val apiKeyFlow = MutableStateFlow("")
     val keyWarningFlow = MutableStateFlow<String?>(null)
     val activeProjectIdFlow = MutableStateFlow<String?>(null)
 
+    @Volatile
     private var wakeLockAcquireHook: (() -> Unit)? = null
+    @Volatile
     private var wakeLockReleaseHook: (() -> Unit)? = null
 
     fun bindServiceWakeLock(acquire: () -> Unit, release: () -> Unit) {
@@ -48,40 +61,7 @@ class RpgtlApp : Application() {
         wakeLockReleaseHook = null
     }
 
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannels()
-
-        val dbFile = File(filesDir, "rpgtl.db")
-        val workCache = File(cacheDir, "rpgtl-work").apply { mkdirs() }
-        engine = RpgtlEngine(dbFile.absolutePath, workCache.absolutePath)
-        keyVault = KeyVault(this)
-        prefsStore = PrefsStore(this)
-        safHelper = SafHelper(this)
-        textMeasurer = AndroidTextMeasurer()
-        coordinator = TranslationCoordinator(
-            launcher = EngineJobLauncher(engine, textMeasurer),
-            onAcquireWakeLock = { wakeLockAcquireHook?.invoke() },
-            onReleaseWakeLock = { wakeLockReleaseHook?.invoke() },
-        )
-
-        if (prefsStore.rememberKey) {
-            when (val res = keyVault.load()) {
-                is KeyLoadResult.Ok -> apiKeyFlow.value = res.key
-                KeyLoadResult.Empty -> {}
-                KeyLoadResult.KeyInvalidated -> {
-                    apiKeyFlow.value = ""
-                    keyWarningFlow.value =
-                        "Kunci enkripsi perangkat berubah. Silakan masukkan ulang API key di Pengaturan."
-                }
-            }
-        }
-
-        activeProjectIdFlow.value = runCatching { engine.currentProjectId() }.getOrNull()
-    }
-
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    fun ensureNotificationChannels() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         val progressChannel = NotificationChannel(
             CHANNEL_PROGRESS,
@@ -100,6 +80,49 @@ class RpgtlApp : Application() {
         }
         nm.createNotificationChannel(progressChannel)
         nm.createNotificationChannel(alertsChannel)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        keyVault = KeyVault(this)
+        prefsStore = PrefsStore(this)
+        safHelper = SafHelper(this)
+        textMeasurer = AndroidTextMeasurer()
+
+        appScope.launch {
+            runCatching {
+                val dbFile = File(filesDir, "rpgtl.db")
+                val workCache = File(cacheDir, "rpgtl-work").apply { mkdirs() }
+                val eng = RpgtlEngine(dbFile.absolutePath, workCache.absolutePath)
+                engine = eng
+                coordinator = TranslationCoordinator(
+                    launcher = EngineJobLauncher(eng, textMeasurer),
+                    notifDispatcher = Dispatchers.IO,
+                    onAcquireWakeLock = { wakeLockAcquireHook?.invoke() },
+                    onReleaseWakeLock = { wakeLockReleaseHook?.invoke() },
+                )
+
+                if (prefsStore.rememberKey) {
+                    when (val res = keyVault.load()) {
+                        is KeyLoadResult.Ok -> apiKeyFlow.value = res.key
+                        KeyLoadResult.Empty -> {}
+                        KeyLoadResult.KeyInvalidated -> {
+                            apiKeyFlow.value = ""
+                            keyWarningFlow.value =
+                                "Kunci enkripsi perangkat berubah. Silakan masukkan ulang API key di Pengaturan."
+                        }
+                    }
+                }
+
+                activeProjectIdFlow.value = runCatching { eng.currentProjectId() }.getOrNull()
+                _isReadyFlow.value = true
+
+                // Sweep orphaned export/staging files after readiness so UI isn't delayed.
+                safHelper.cleanStaleTempFiles()
+            }.onFailure { t ->
+                _initErrorFlow.value = t.userMessage()
+            }
+        }
     }
 
     companion object {

@@ -1,13 +1,42 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::extract::{
-    expr_fancy_regex, extract_file, is_cmd, lit_fancy_regex, note_tag_regex, rb_lit_regex,
-    read_multi, ExtractOptions, NOTE_TAGS,
+    expr_matches, extract_file, is_cmd, note_tag_regex, parse_quoted_lit, rb_lit_regex, read_multi,
+    ExtractOptions, NOTE_TAGS,
 };
 use crate::plugins::{draw_lits, PluginAllow};
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Idx(usize),
+}
+
+fn segs_to_key(p: &[PathSeg<'_>]) -> String {
+    let mut out = String::with_capacity(p.len() * 8 + 2);
+    out.push('[');
+    for (i, seg) in p.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match seg {
+            PathSeg::Idx(n) => {
+                let _ = write!(out, "{n}");
+            }
+            PathSeg::Key(s) => {
+                if let Ok(q) = serde_json::to_string(s) {
+                    out.push_str(&q);
+                }
+            }
+        }
+    }
+    out.push(']');
+    out
+}
 
 fn norm_path_json(path_str: &str) -> String {
     let Ok(arr) = serde_json::from_str::<Vec<Value>>(path_str) else {
@@ -27,10 +56,6 @@ fn norm_path_json(path_str: &str) -> String {
         })
         .collect();
     serde_json::to_string(&normed).unwrap_or_else(|_| path_str.to_string())
-}
-
-fn path_to_key(p: &[Value]) -> String {
-    serde_json::to_string(p).unwrap_or_default()
 }
 
 fn get_at<'a>(root: &'a Value, path: &[Value]) -> Option<&'a Value> {
@@ -64,6 +89,7 @@ fn same_deep(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[inline]
 fn kind_of(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -75,6 +101,7 @@ fn kind_of(v: &Value) -> &'static str {
     }
 }
 
+#[inline]
 fn body_of(c: &Value) -> Option<i64> {
     match c.get("code").and_then(Value::as_i64) {
         Some(101) => Some(401),
@@ -90,8 +117,8 @@ struct SplitList<'a> {
 }
 
 fn split_list(list: &[Value]) -> SplitList<'_> {
-    let mut rest = Vec::new();
-    let mut idx = Vec::new();
+    let mut rest = Vec::with_capacity(list.len());
+    let mut idx = Vec::with_capacity(list.len());
     let mut runs = HashMap::new();
     let mut i = 0;
     while i < list.len() {
@@ -113,10 +140,12 @@ fn split_list(list: &[Value]) -> SplitList<'_> {
     SplitList { rest, idx, runs }
 }
 
+#[inline]
 fn same_cmd_slice(a: &[&Value], b: &[&Value]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_deep(x, y))
 }
 
+#[inline]
 fn shape_eq(x: &Value, y: &Value) -> bool {
     x.get("code") == y.get("code")
         && x.get("indent") == y.get("indent")
@@ -148,20 +177,24 @@ struct Guard<'a> {
 }
 
 impl<'a> Guard<'a> {
-    fn bad(&mut self, p: &[Value], why: &str) {
+    fn bad(&mut self, p: &[PathSeg<'_>], why: &str) {
         if let Some(d) = self.dry.as_mut() {
             *d += 1;
             return;
         }
         if self.probs.len() < 20 {
-            self.probs.push(format!("{} {}: {why}", self.file, path_to_key(p)));
+            self.probs.push(format!("{} {}: {why}", self.file, segs_to_key(p)));
         }
     }
 
     fn mask_lit(x: &str) -> String {
         rb_lit_regex()
             .replace_all(x, |caps: &regex::Captures| {
-                if caps.get(1).is_some() { "\"\"" } else { "''" }
+                if caps.get(1).is_some() {
+                    "\"\""
+                } else {
+                    "''"
+                }
             })
             .into_owned()
     }
@@ -181,22 +214,22 @@ impl<'a> Guard<'a> {
         acc
     }
 
-    fn cmp_json(&mut self, a: &str, b: &str, p: &[Value]) {
-        let (Ok(va), Ok(vb)) = (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) else {
+    fn cmp_json<'b>(&mut self, a: &str, b: &str, p: &mut Vec<PathSeg<'b>>) {
+        let (Ok(va), Ok(vb)) = (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b))
+        else {
             self.bad(p, "JSON bersarang tidak valid setelah diubah");
             return;
         };
-        let mut q = p.to_vec();
-        q.push(json!("@json"));
-        self.walk_json(&va, &vb, &q);
+        let mut q: Vec<PathSeg<'_>> = p.iter().copied().collect();
+        q.push(PathSeg::Key("@json"));
+        self.walk_json(&va, &vb, &mut q);
     }
 
-    fn walk_json(&mut self, x: &Value, y: &Value, q: &[Value]) {
+    fn walk_json<'b>(&mut self, x: &'b Value, y: &Value, q: &mut Vec<PathSeg<'b>>) {
         if self.dry.is_none() && self.probs.len() >= 20 {
             return;
         }
-        let tx = kind_of(x);
-        if tx != kind_of(y) {
+        if kind_of(x) != kind_of(y) {
             self.bad(q, "tipe berubah");
             return;
         }
@@ -205,10 +238,10 @@ impl<'a> Guard<'a> {
                 if sx == sy {
                     return;
                 }
-                let key = path_to_key(q);
+                let key = segs_to_key(q);
                 if self.allow_jd.contains(&key) {
                     let mk = |z: &str| {
-                        let mut o = String::new();
+                        let mut o = String::with_capacity(z.len());
                         let mut last = 0;
                         for l in draw_lits(z) {
                             o.push_str(&z[last..l.at]);
@@ -237,9 +270,9 @@ impl<'a> Guard<'a> {
                     return;
                 }
                 for (i, (vx, vy)) in ax.iter().zip(ay.iter()).enumerate() {
-                    let mut nq = q.to_vec();
-                    nq.push(json!(i));
-                    self.walk_json(vx, vy, &nq);
+                    q.push(PathSeg::Idx(i));
+                    self.walk_json(vx, vy, q);
+                    q.pop();
                 }
             }
             (Value::Object(mx), Value::Object(my)) => {
@@ -248,9 +281,9 @@ impl<'a> Guard<'a> {
                     return;
                 }
                 for (k, vx) in mx {
-                    let mut nq = q.to_vec();
-                    nq.push(json!(k));
-                    self.walk_json(vx, &my[k], &nq);
+                    q.push(PathSeg::Key(k.as_str()));
+                    self.walk_json(vx, &my[k], q);
+                    q.pop();
                 }
             }
             _ => {
@@ -261,35 +294,51 @@ impl<'a> Guard<'a> {
         }
     }
 
-    fn ok_at(&mut self, a: &SplitList<'_>, b: &SplitList<'_>, p: &[Value], r: usize, j: usize, k: usize) -> bool {
+    fn ok_at<'b>(
+        &mut self,
+        a: &SplitList<'b>,
+        b: &SplitList<'_>,
+        p: &mut Vec<PathSeg<'b>>,
+        r: usize,
+        j: usize,
+        k: usize,
+    ) -> bool {
         if !shape_eq(a.rest[r], b.rest[j]) {
             return false;
         }
-        let mut hp = p.to_vec();
-        hp.push(json!(a.idx[r]));
+        p.push(PathSeg::Idx(a.idx[r]));
         let saved_dry = self.dry.take();
         self.dry = Some(0);
-        self.cmp(a.rest[r], b.rest[j], &hp, None);
+        self.cmp(a.rest[r], b.rest[j], p, None);
         let same = self.dry.unwrap_or(1) == 0;
         self.dry = saved_dry;
         if !same {
+            p.pop();
             return false;
         }
         let ra = a.runs.get(&r).map(Vec::as_slice).unwrap_or(&[]);
-        let mut rb = Vec::new();
-        for t in 0..=k {
-            if let Some(seg) = b.runs.get(&(j + t)) {
-                rb.extend_from_slice(seg);
+        let runs_match = if k == 0 {
+            let rb = b.runs.get(&j).map(Vec::as_slice).unwrap_or(&[]);
+            same_cmd_slice(ra, rb)
+        } else {
+            let mut rb = Vec::new();
+            for t in 0..=k {
+                if let Some(seg) = b.runs.get(&(j + t)) {
+                    rb.extend_from_slice(seg);
+                }
             }
-        }
-        same_cmd_slice(ra, &rb) || self.allow_b.contains(&path_to_key(&hp))
+            same_cmd_slice(ra, &rb)
+        };
+        let ok = runs_match || self.allow_b.contains(&segs_to_key(p));
+        p.pop();
+        ok
     }
 
-    fn align_extra(
+    fn align_extra<'b>(
         &mut self,
-        a: &SplitList<'_>,
+        a: &SplitList<'b>,
         b: &SplitList<'_>,
-        p: &[Value],
+        p: &mut Vec<PathSeg<'b>>,
         mut r: usize,
         mut j: usize,
         left: usize,
@@ -297,12 +346,6 @@ impl<'a> Guard<'a> {
         dead: &mut HashSet<(usize, usize)>,
     ) -> bool {
         let n = a.rest.len();
-        let hdr_ok = |g: &Guard<'_>, rr: usize| {
-            let mut hp = p.to_vec();
-            hp.push(json!(a.idx[rr]));
-            a.rest[rr].get("code").and_then(Value::as_i64) == Some(101)
-                && g.allow_b.contains(&path_to_key(&hp))
-        };
         let dup = |jj: usize, t: usize| {
             b.rest.get(jj + t).is_some_and(|c| {
                 c.get("code").and_then(Value::as_i64) == Some(101)
@@ -316,8 +359,16 @@ impl<'a> Guard<'a> {
             if r == n {
                 return left == 0;
             }
-            if left > 0 && hdr_ok(self, r) && dup(j, 1) {
-                break;
+            if left > 0
+                && a.rest[r].get("code").and_then(Value::as_i64) == Some(101)
+                && dup(j, 1)
+            {
+                p.push(PathSeg::Idx(a.idx[r]));
+                let ok_hdr = self.allow_b.contains(&segs_to_key(p));
+                p.pop();
+                if ok_hdr {
+                    break;
+                }
             }
             if !self.ok_at(a, b, p, r, j, 0) {
                 for idx in pushed {
@@ -351,7 +402,7 @@ impl<'a> Guard<'a> {
         false
     }
 
-    fn cmp_list(&mut self, a_arr: &[Value], b_arr: &[Value], p: &[Value]) {
+    fn cmp_list<'b>(&mut self, a_arr: &'b [Value], b_arr: &[Value], p: &mut Vec<PathSeg<'b>>) {
         let a = split_list(a_arr);
         let b = split_list(b_arr);
         let n = a.rest.len();
@@ -370,48 +421,86 @@ impl<'a> Guard<'a> {
         }
         let mut j = 0;
         for (r, &c) in a.rest.iter().enumerate() {
-            let mut hp = p.to_vec();
-            hp.push(json!(a.idx[r]));
-            self.cmp(c, b.rest[j], &hp, None);
+            p.push(PathSeg::Idx(a.idx[r]));
+            self.cmp(c, b.rest[j], p, None);
             let ra = a.runs.get(&r).map(Vec::as_slice).unwrap_or(&[]);
-            let mut rb = Vec::new();
-            for t in 0..=ks[r] {
-                if let Some(seg) = b.runs.get(&(j + t)) {
-                    rb.extend_from_slice(seg);
+            if ks[r] == 0 {
+                let rb = b.runs.get(&j).map(Vec::as_slice).unwrap_or(&[]);
+                j += 1;
+                if same_cmd_slice(ra, rb) {
+                    p.pop();
+                    continue;
+                }
+                let hkey = segs_to_key(p);
+                if !self.allow_b.contains(&hkey) {
+                    self.bad(p, "baris dialog berubah di luar whitelist");
+                    p.pop();
+                    continue;
+                }
+                if rb.is_empty() {
+                    self.bad(p, "blok dialog menjadi kosong");
+                    p.pop();
+                    continue;
+                }
+                let want_body = body_of(c);
+                for x in rb {
+                    let obj = x.as_object();
+                    let valid = obj.is_some_and(|o| {
+                        o.len() == 3
+                            && x.get("code").and_then(Value::as_i64) == want_body
+                            && x.get("indent") == c.get("indent")
+                            && x.get("parameters")
+                                .and_then(Value::as_array)
+                                .is_some_and(|pa| pa.len() == 1 && pa[0].is_string())
+                    });
+                    if !valid {
+                        self.bad(p, "baris dialog baru tidak valid");
+                    }
+                }
+            } else {
+                let mut rb = Vec::new();
+                for t in 0..=ks[r] {
+                    if let Some(seg) = b.runs.get(&(j + t)) {
+                        rb.extend_from_slice(seg);
+                    }
+                }
+                j += ks[r] + 1;
+                if same_cmd_slice(ra, &rb) {
+                    p.pop();
+                    continue;
+                }
+                let hkey = segs_to_key(p);
+                if !self.allow_b.contains(&hkey) {
+                    self.bad(p, "baris dialog berubah di luar whitelist");
+                    p.pop();
+                    continue;
+                }
+                if rb.is_empty() {
+                    self.bad(p, "blok dialog menjadi kosong");
+                    p.pop();
+                    continue;
+                }
+                let want_body = body_of(c);
+                for x in &rb {
+                    let obj = x.as_object();
+                    let valid = obj.is_some_and(|o| {
+                        o.len() == 3
+                            && x.get("code").and_then(Value::as_i64) == want_body
+                            && x.get("indent") == c.get("indent")
+                            && x.get("parameters")
+                                .and_then(Value::as_array)
+                                .is_some_and(|pa| pa.len() == 1 && pa[0].is_string())
+                    });
+                    if !valid {
+                        self.bad(p, "baris dialog baru tidak valid");
+                    }
                 }
             }
-            j += ks[r] + 1;
-            if same_cmd_slice(ra, &rb) {
-                continue;
-            }
-            let hkey = path_to_key(&hp);
-            if !self.allow_b.contains(&hkey) {
-                self.bad(&hp, "baris dialog berubah di luar whitelist");
-                continue;
-            }
-            if rb.is_empty() {
-                self.bad(&hp, "blok dialog menjadi kosong");
-                continue;
-            }
-            let want_body = body_of(c);
-            for x in &rb {
-                let obj = x.as_object();
-                let valid = obj.is_some_and(|o| {
-                    o.len() == 3
-                        && x.get("code").and_then(Value::as_i64) == want_body
-                        && x.get("indent") == c.get("indent")
-                        && x.get("parameters")
-                            .and_then(Value::as_array)
-                            .is_some_and(|pa| pa.len() == 1 && pa[0].is_string())
-                });
-                if !valid {
-                    self.bad(&hp, "baris dialog baru tidak valid");
-                }
-            }
+            p.pop();
         }
     }
 
-    fn cmp(&mut self, a: &Value, b: &Value, p: &[Value], key: Option<&str>) {
+    fn cmp<'b>(&mut self, a: &'b Value, b: &Value, p: &mut Vec<PathSeg<'b>>, key: Option<&str>) {
         if self.dry.is_none() && self.probs.len() >= 20 {
             return;
         }
@@ -421,8 +510,11 @@ impl<'a> Guard<'a> {
         }
         match (a, b) {
             (Value::String(sa), Value::String(sb)) => {
-                let pk = path_to_key(p);
-                if sa == sb || self.allow_s.contains(&pk) {
+                if sa == sb {
+                    return;
+                }
+                let pk = segs_to_key(p);
+                if self.allow_s.contains(&pk) {
                     return;
                 }
                 if self.allow_j.contains(&pk) {
@@ -431,9 +523,14 @@ impl<'a> Guard<'a> {
                 }
                 if self.allow_r.contains(&pk) {
                     let rm = |x: &str| -> Option<String> {
-                        if let Ok(Some(cap)) = lit_fancy_regex().captures(x) {
-                            Some(format!("{}{}{}{}", &cap[1], &cap[2], &cap[2], &cap[4]))
-                        } else if expr_fancy_regex().is_match(x).unwrap_or(false) {
+                        if let Some((lead, q, _, trail)) = parse_quoted_lit(x) {
+                            let mut s = String::with_capacity(lead.len() + trail.len() + 2);
+                            s.push_str(lead);
+                            s.push(q);
+                            s.push(q);
+                            s.push_str(trail);
+                            Some(s)
+                        } else if expr_matches(x) {
                             Some(x.to_string())
                         } else {
                             None
@@ -445,7 +542,7 @@ impl<'a> Guard<'a> {
                     }
                     return;
                 }
-                if let Some(am) = self.allow_m.get(&pk).cloned() {
+                if let Some(am) = self.allow_m.get(&pk) {
                     let mask = |x: &str| -> Option<String> {
                         if am.k == 0 {
                             let head = x.get(..am.at + 1)?;
@@ -456,9 +553,7 @@ impl<'a> Guard<'a> {
                                 Some(head.to_string())
                             }
                         } else if am.k == am.n - 1 {
-                            am.end_re
-                                .find(x)
-                                .map(|m| x[m.end()..].to_string())
+                            am.end_re.find(x).map(|m| x[m.end()..].to_string())
                         } else if am.end_re.is_match(x) {
                             None
                         } else {
@@ -498,43 +593,39 @@ impl<'a> Guard<'a> {
                     return;
                 }
                 for (i, (x, y)) in aa.iter().zip(ab.iter()).enumerate() {
-                    let mut np = p.to_vec();
-                    np.push(json!(i));
-                    self.cmp(x, y, &np, None);
+                    p.push(PathSeg::Idx(i));
+                    self.cmp(x, y, p, None);
+                    p.pop();
                 }
             }
             (Value::Object(ma), Value::Object(mb)) => {
-                let mut ka: Vec<&String> = ma.keys().collect();
-                let mut kb: Vec<&String> = mb.keys().collect();
-                ka.sort();
-                kb.sort();
-                if ka != kb {
+                if ma.len() != mb.len() || ma.keys().any(|k| !mb.contains_key(k)) {
                     self.bad(p, "key berubah");
                     return;
                 }
-                if ma.get("code").and_then(Value::as_i64) == Some(402)
-                    && ma
-                        .get("parameters")
-                        .and_then(|x| x.get(1))
-                        .is_some_and(Value::is_string)
-                {
-                    let mut p402 = p.to_vec();
-                    p402.push(json!("parameters"));
-                    p402.push(json!(1));
-                    self.allow_s.insert(path_to_key(&p402));
+                if ma.get("code").and_then(Value::as_i64) == Some(402) {
+                    let pa = ma.get("parameters").and_then(|x| x.get(1));
+                    let pb = mb.get("parameters").and_then(|x| x.get(1));
+                    if pa.is_some_and(Value::is_string) && pa != pb {
+                        p.push(PathSeg::Key("parameters"));
+                        p.push(PathSeg::Idx(1));
+                        self.allow_s.insert(segs_to_key(p));
+                        p.pop();
+                        p.pop();
+                    }
                 }
-                for k in ka {
-                    let mut np = p.to_vec();
-                    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
-                        if let Ok(n) = k.parse::<u64>() {
-                            np.push(json!(n));
-                        } else {
-                            np.push(json!(k));
+                for (k, va) in ma.iter() {
+                    let seg = if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
+                        match k.parse::<usize>() {
+                            Ok(n) => PathSeg::Idx(n),
+                            Err(_) => PathSeg::Key(k.as_str()),
                         }
                     } else {
-                        np.push(json!(k));
-                    }
-                    self.cmp(&ma[k], &mb[k], &np, Some(k.as_str()));
+                        PathSeg::Key(k.as_str())
+                    };
+                    p.push(seg);
+                    self.cmp(va, &mb[k], p, Some(k.as_str()));
+                    p.pop();
                 }
             }
             _ => {
@@ -581,10 +672,10 @@ pub fn diff_guard(
                 let di = pp.len() >= 2 && pp[pp.len() - 2] == json!("#d");
                 let lp = if di { &pp[..pp.len() - 2] } else { &pp[..] };
                 let lp_norm = norm_path_json(&serde_json::to_string(lp).unwrap());
-                g.allow_jl.insert(lp_norm.clone());
                 if di {
-                    g.allow_jd.insert(lp_norm);
+                    g.allow_jd.insert(lp_norm.clone());
                 }
+                g.allow_jl.insert(lp_norm);
                 if let Some(j_idx) = pp.iter().position(|v| v == &json!("@json")) {
                     let head_norm = norm_path_json(&serde_json::to_string(&pp[..j_idx]).unwrap());
                     g.allow_j.insert(head_norm);
@@ -604,7 +695,8 @@ pub fn diff_guard(
                             rp.push(json!(i + k));
                             rp.push(json!("parameters"));
                             rp.push(json!(4));
-                            g.allow_r.insert(norm_path_json(&path_to_key(&rp)));
+                            g.allow_r
+                                .insert(norm_path_json(&serde_json::to_string(&rp).unwrap_or_default()));
                         }
                         continue;
                     }
@@ -616,7 +708,7 @@ pub fn diff_guard(
                                 mp.push(json!("parameters"));
                                 mp.push(json!(0));
                                 g.allow_m.insert(
-                                    norm_path_json(&path_to_key(&mp)),
+                                    norm_path_json(&serde_json::to_string(&mp).unwrap_or_default()),
                                     MultiAllow {
                                         k,
                                         n,
@@ -632,15 +724,17 @@ pub fn diff_guard(
         } else if e.category == "script-teks" {
             if let Ok(pp) = serde_json::from_str::<Vec<Value>>(&e.path) {
                 if pp.len() >= 2 {
-                    g.allow_l
-                        .insert(norm_path_json(&serde_json::to_string(&pp[..pp.len() - 2]).unwrap()));
+                    g.allow_l.insert(norm_path_json(
+                        &serde_json::to_string(&pp[..pp.len() - 2]).unwrap(),
+                    ));
                 }
             }
         } else if e.category == "note-tag" {
             if let Ok(pp) = serde_json::from_str::<Vec<Value>>(&e.path) {
                 if pp.len() >= 2 {
-                    g.allow_n
-                        .insert(norm_path_json(&serde_json::to_string(&pp[..pp.len() - 2]).unwrap()));
+                    g.allow_n.insert(norm_path_json(
+                        &serde_json::to_string(&pp[..pp.len() - 2]).unwrap(),
+                    ));
                 }
             }
         } else if e.kind == "block" {
@@ -650,6 +744,7 @@ pub fn diff_guard(
         }
     }
 
-    g.cmp(orig, next, &[], None);
+    let mut pbuf = Vec::with_capacity(12);
+    g.cmp(orig, next, &mut pbuf, None);
     g.probs
 }

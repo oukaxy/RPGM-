@@ -6,6 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +25,13 @@ data class TranslationRequest(
     val apiKey: String,
     val cats: List<String>? = null,
     val filter: FfiEntryFilter? = null,
+)
+
+private data class NotifSnapshot(
+    val done: Long,
+    val total: Long,
+    val phase: String,
+    val etaSec: Long?,
 )
 
 sealed interface JobUiState {
@@ -137,6 +146,7 @@ class EngineJobLauncher(
 class TranslationCoordinator(
     private val launcher: JobLauncher,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val notifDispatcher: CoroutineDispatcher? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val notifThrottleMs: Long = 1_000L,
     private val onAcquireWakeLock: () -> Unit = {},
@@ -144,9 +154,19 @@ class TranslationCoordinator(
     private val onJobEnded: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val notifScope = notifDispatcher?.let { CoroutineScope(SupervisorJob() + it) }
     private val lock = Any()
     private val _state = MutableStateFlow<JobUiState>(JobUiState.Idle)
     val state: StateFlow<JobUiState> = _state.asStateFlow()
+
+    private val _runningProjectIdFlow = MutableStateFlow<String?>(null)
+    val runningProjectIdFlow: StateFlow<String?> = _runningProjectIdFlow.asStateFlow()
+
+    private val _isRunningFlow = MutableStateFlow(false)
+    val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
+
+    private val _terminalEventFlow = MutableStateFlow(0L)
+    val terminalEventFlow: StateFlow<Long> = _terminalEventFlow.asStateFlow()
 
     private var pendingRequest: TranslationRequest? = null
     private var activeHandle: ActiveTranslationHandle? = null
@@ -155,6 +175,21 @@ class TranslationCoordinator(
     private var currentProjectId: String? = null
     private var timeoutRequested = false
     private var lastNotifAtMs = 0L
+    private var lastNotifSnapshot: NotifSnapshot? = null
+
+    private fun setState(next: JobUiState) {
+        _state.value = next
+        val rpid = when (next) {
+            is JobUiState.Running -> next.projectId
+            is JobUiState.Pausing -> next.projectId
+            else -> null
+        }
+        _runningProjectIdFlow.value = rpid
+        _isRunningFlow.value = rpid != null
+        if (next is JobUiState.Finished || next is JobUiState.QuotaPaused || next is JobUiState.Failed) {
+            _terminalEventFlow.value = _terminalEventFlow.value + 1L
+        }
+    }
 
     fun stageRequest(req: TranslationRequest) {
         synchronized(lock) {
@@ -168,11 +203,7 @@ class TranslationCoordinator(
         req
     }
 
-    fun runningProjectId(): String? = when (val s = _state.value) {
-        is JobUiState.Running -> s.projectId
-        is JobUiState.Pausing -> s.projectId
-        else -> null
-    }
+    fun runningProjectId(): String? = _runningProjectIdFlow.value
 
     fun isRunning(projectId: String? = null): Boolean {
         val active = runningProjectId() ?: return false
@@ -186,12 +217,28 @@ class TranslationCoordinator(
             }
             timeoutRequested = false
             lastNotifAtMs = 0L
+            lastNotifSnapshot = null
             currentProjectId = req.projectId
             activeSink = sink
-            _state.value = JobUiState.Running(projectId = req.projectId)
+            setState(JobUiState.Running(projectId = req.projectId))
         }
 
         onAcquireWakeLock()
+
+        val notifChannel: Channel<NotifSnapshot>? = if (notifScope != null) {
+            Channel(Channel.CONFLATED)
+        } else {
+            null
+        }
+        val notifJob: Job? = if (notifScope != null && notifChannel != null) {
+            notifScope.launch {
+                for (snap in notifChannel) {
+                    sink.updateProgress(snap.done, snap.total, snap.phase, snap.etaSec)
+                }
+            }
+        } else {
+            null
+        }
 
         val listener = object : ProgressListener {
             override fun onProgress(p: FfiTranslationProgress) {
@@ -207,23 +254,33 @@ class TranslationCoordinator(
                     phase = p.phase,
                     waitMsg = p.waitMsg,
                     thinkingWarn = p.thinkingWarn,
-                    batches = p.batches,
+                    batches = emptyList(),
                 )
+                val snap = NotifSnapshot(running.done, running.total, running.phase, running.etaSec)
                 val shouldNotify = synchronized(lock) {
                     if (_state.value !is JobUiState.Pausing) {
-                        _state.value = running
+                        setState(running)
                     }
-                    val now = clockMs()
-                    val finishedAll = p.total > 0uL && p.done >= p.total
-                    if (finishedAll || lastNotifAtMs == 0L || (now - lastNotifAtMs) >= notifThrottleMs) {
-                        lastNotifAtMs = now
-                        true
-                    } else {
+                    if (snap == lastNotifSnapshot) {
                         false
+                    } else {
+                        val now = clockMs()
+                        val finishedAll = p.total > 0uL && p.done >= p.total
+                        if (finishedAll || lastNotifAtMs == 0L || (now - lastNotifAtMs) >= notifThrottleMs) {
+                            lastNotifAtMs = now
+                            lastNotifSnapshot = snap
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
                 if (shouldNotify) {
-                    sink.updateProgress(running.done, running.total, running.phase, running.etaSec)
+                    if (notifChannel != null) {
+                        notifChannel.trySend(snap)
+                    } else {
+                        sink.updateProgress(snap.done, snap.total, snap.phase, snap.etaSec)
+                    }
                 }
             }
 
@@ -251,6 +308,8 @@ class TranslationCoordinator(
             } catch (t: Throwable) {
                 failure = t
             } finally {
+                notifChannel?.close()
+                notifJob?.cancelAndJoin()
                 val wasTimeout: Boolean
                 val sinkRef: NotificationSink?
                 synchronized(lock) {
@@ -273,15 +332,15 @@ class TranslationCoordinator(
                             tokensOut = 0uL,
                             stopped = true,
                         )
-                        _state.value = JobUiState.QuotaPaused(req.projectId, summary)
+                        setState(JobUiState.QuotaPaused(req.projectId, summary))
                         sinkRef?.postQuotaPaused(summary)
                     } else if (failure != null) {
                         val msg = failure.userMessage()
                         val fatal = failure !is uniffi.rpgtl_core.RpgtlException.LlmTransient
-                        _state.value = JobUiState.Failed(req.projectId, msg, fatal)
+                        setState(JobUiState.Failed(req.projectId, msg, fatal))
                         sinkRef?.postError(msg, fatal)
                     } else if (finalSummary != null) {
-                        _state.value = JobUiState.Finished(req.projectId, finalSummary)
+                        setState(JobUiState.Finished(req.projectId, finalSummary))
                         sinkRef?.postFinished(finalSummary)
                     }
                 } finally {
@@ -302,7 +361,7 @@ class TranslationCoordinator(
         synchronized(lock) {
             val pid = currentProjectId ?: return
             if (_state.value is JobUiState.Running) {
-                _state.value = JobUiState.Pausing(pid)
+                setState(JobUiState.Pausing(pid))
             }
             handle = activeHandle
         }
@@ -317,7 +376,7 @@ class TranslationCoordinator(
             timeoutRequested = true
             pid = currentProjectId
             if (pid != null && _state.value is JobUiState.Running) {
-                _state.value = JobUiState.Pausing(pid)
+                setState(JobUiState.Pausing(pid))
             }
             handle = activeHandle
             jobToJoin = activeJob
@@ -326,14 +385,14 @@ class TranslationCoordinator(
         jobToJoin?.join()
         if (pid != null && _state.value !is JobUiState.QuotaPaused) {
             val fallback = FfiTranslationSummary(0uL, 0uL, 0uL, 0uL, 0uL, stopped = true)
-            _state.value = JobUiState.QuotaPaused(pid, fallback)
+            setState(JobUiState.QuotaPaused(pid, fallback))
         }
     }
 
     fun clearTerminalState() {
         synchronized(lock) {
             if (_state.value !is JobUiState.Running && _state.value !is JobUiState.Pausing) {
-                _state.value = JobUiState.Idle
+                setState(JobUiState.Idle)
             }
         }
     }

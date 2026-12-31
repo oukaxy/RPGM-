@@ -36,32 +36,37 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
     private val _state = MutableStateFlow(EksporUiState())
     val state: StateFlow<EksporUiState> = _state.asStateFlow()
 
-    init {
-        refresh()
-    }
-
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val pid = app.activeProjectIdFlow.value ?: app.engine.currentProjectId() ?: return@runCatching null
                 app.engine.getProject(pid)
             }.onSuccess { detail ->
-                _state.update { it.copy(project = detail) }
+                val prev = _state.value
+                if (prev.project?.id != null && prev.project.id != detail?.id) {
+                    deleteQuietly(prev.patchFile)
+                    deleteQuietly(prev.rgssFile)
+                    _state.update { it.copy(project = detail, patchFile = null, patchResult = null, rgssFile = null, rgssResult = null) }
+                } else {
+                    _state.update { it.copy(project = detail) }
+                }
             }
         }
     }
 
     fun buildPatchZip() {
         val proj = _state.value.project ?: return
+        val prevFile = _state.value.patchFile
         _state.update { it.copy(busy = true, error = null, message = null, patchResult = null, patchFile = null) }
         viewModelScope.launch(Dispatchers.IO) {
+            deleteQuietly(prevFile)
             val outFile = app.safHelper.createExportTempFile("patch-${proj.id}.zip")
             runCatching {
                 val model = app.engine.loadGlobalConfig().model
                 val res = app.engine.exportPatchZip(proj.id, model, outFile.absolutePath, app.textMeasurer)
                 res to if (res.ok && outFile.exists()) outFile else null
             }.onSuccess { (res, file) ->
-                if (file == null) runCatching { if (outFile.exists()) outFile.delete() }
+                if (file == null) deleteQuietly(outFile)
                 _state.update {
                     it.copy(
                         busy = false,
@@ -72,7 +77,7 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }.onFailure { t ->
-                runCatching { if (outFile.exists()) outFile.delete() }
+                deleteQuietly(outFile)
                 _state.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
@@ -80,8 +85,10 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
 
     fun rebuildRgss3a(origUri: Uri) {
         val proj = _state.value.project ?: return
+        val prevFile = _state.value.rgssFile
         _state.update { it.copy(busy = true, error = null, message = null, rgssResult = null, rgssFile = null) }
         viewModelScope.launch(Dispatchers.IO) {
+            deleteQuietly(prevFile)
             val outFile = app.safHelper.createExportTempFile("Game-id-${proj.id}.rgss3a")
             runCatching {
                 val model = app.engine.loadGlobalConfig().model
@@ -98,7 +105,7 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 res to if (res.ok && outFile.exists()) outFile else null
             }.onSuccess { (res, file) ->
-                if (file == null) runCatching { if (outFile.exists()) outFile.delete() }
+                if (file == null) deleteQuietly(outFile)
                 _state.update {
                     it.copy(
                         busy = false,
@@ -109,7 +116,7 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }.onFailure { t ->
-                runCatching { if (outFile.exists()) outFile.delete() }
+                deleteQuietly(outFile)
                 _state.update { it.copy(busy = false, error = t.userMessage()) }
             }
         }
@@ -149,6 +156,18 @@ class EksporViewModel(application: Application) : AndroidViewModel(application) 
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    override fun onCleared() {
+        deleteQuietly(_state.value.patchFile)
+        deleteQuietly(_state.value.rgssFile)
+        super.onCleared()
+    }
+
+    private fun deleteQuietly(file: File?) {
+        if (file != null) {
+            runCatching { if (file.exists()) file.delete() }
         }
     }
 }

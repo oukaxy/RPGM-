@@ -8,13 +8,16 @@ use fancy_regex::Regex as FancyRegex;
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::error::RpgtlError;
 use crate::marshal::marshal_to_view;
-use crate::plugins::{allow_sets, auto_param, looks_struct, nested_leaves, PluginAllow};
-use crate::text::{is_translatable, key_only};
-use crate::vocab::{detect_lang, is_ja, lang_allowed, replace_esc, LangSkipStats, ESC_PATTERN};
+use crate::plugins::{allow_sets, auto_param, looks_struct, nested_leaves, param_risky_key, PluginAllow};
+use crate::text::key_only;
+use crate::vocab::{
+    is_ja, lang_allowed_stripped, lang_info_fast, may_have_esc, needs_fancy_esc, replace_esc,
+    LangSkipStats, ESC_FAST_PATTERN, ESC_PATTERN,
+};
 
 pub const NOTE_TAGS: &[&str] = &["図鑑特徴"];
 const SYS_LISTS: &[&str] = &["skillTypes", "weaponTypes", "armorTypes", "equipTypes", "elements"];
@@ -35,20 +38,29 @@ pub fn db_fields(base: &str) -> Option<&'static [&'static str]> {
 }
 
 pub fn db_cat(base: &str, field: &str) -> String {
-    let b = base.to_lowercase();
-    if matches!(base, "Skills" | "Items" | "Weapons" | "Armors") {
-        return match field {
-            "name" => format!("{b}-label"),
-            "description" => format!("{b}-deskripsi"),
-            _ => b,
-        };
+    match (base, field) {
+        ("Skills", "name") => "skills-label".to_string(),
+        ("Skills", "description") => "skills-deskripsi".to_string(),
+        ("Skills", _) => "skills".to_string(),
+        ("Items", "name") => "items-label".to_string(),
+        ("Items", "description") => "items-deskripsi".to_string(),
+        ("Items", _) => "items".to_string(),
+        ("Weapons", "name") => "weapons-label".to_string(),
+        ("Weapons", "description") => "weapons-deskripsi".to_string(),
+        ("Weapons", _) => "weapons".to_string(),
+        ("Armors", "name") => "armors-label".to_string(),
+        ("Armors", "description") => "armors-deskripsi".to_string(),
+        ("Armors", _) => "armors".to_string(),
+        ("Classes", "name") => "classes-label".to_string(),
+        ("Classes", _) => "classes".to_string(),
+        ("Enemies", "name") => "enemies-label".to_string(),
+        ("Enemies", _) => "enemies".to_string(),
+        ("States", "name") => "states-label".to_string(),
+        ("States", _) => "states".to_string(),
+        ("Actors", "nickname") => "actors-label".to_string(),
+        ("Actors", _) => "actors".to_string(),
+        _ => base.to_lowercase(),
     }
-    if (field == "name" && matches!(base, "Classes" | "Enemies" | "States"))
-        || (base == "Actors" && field == "nickname")
-    {
-        return format!("{b}-label");
-    }
-    b
 }
 
 pub fn normalize_data_path(p: &str) -> Option<String> {
@@ -56,7 +68,11 @@ pub fn normalize_data_path(p: &str) -> Option<String> {
     let ace_re = ACE_RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:System|Map\d+|CommonEvents|Troops|Actors|Classes|Skills|Items|Weapons|Armors|Enemies|States)\.rvdata2$").unwrap()
     });
-    let fixed = p.replace('\\', "/");
+    let fixed = if p.contains('\\') {
+        std::borrow::Cow::Owned(p.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    };
     let parts: Vec<&str> = fixed.split('/').collect();
     if parts.len() >= 2
         && parts[parts.len() - 2].eq_ignore_ascii_case("data")
@@ -65,7 +81,10 @@ pub fn normalize_data_path(p: &str) -> Option<String> {
         return Some(format!("Data/{}", parts[parts.len() - 1]));
     }
     let idx = parts.iter().rposition(|&x| x.eq_ignore_ascii_case("data"))?;
-    if idx != parts.len() - 2 || !parts[idx + 1].to_lowercase().ends_with(".json") {
+    let fname = parts[idx + 1];
+    if idx != parts.len() - 2
+        || !(fname.len() >= 5 && fname[fname.len() - 5..].eq_ignore_ascii_case(".json"))
+    {
         return None;
     }
     let www = if idx > 0 && parts[idx - 1].eq_ignore_ascii_case("www") {
@@ -73,13 +92,23 @@ pub fn normalize_data_path(p: &str) -> Option<String> {
     } else {
         ""
     };
-    Some(format!("{www}data/{}", parts[idx + 1]))
+    Some(format!("{www}data/{fname}"))
 }
 
+#[inline]
 pub fn is_lang_path(path: &str) -> bool {
-    let low = path.replace('\\', "/").to_lowercase();
-    let trimmed = low.strip_prefix("./").unwrap_or(&low);
-    trimmed.starts_with("languages/") && trimmed.ends_with(".json")
+    let bytes = path.as_bytes();
+    let mut start = 0usize;
+    if bytes.len() >= 2 && bytes[0] == b'.' && (bytes[1] == b'/' || bytes[1] == b'\\') {
+        start = 2;
+    }
+    if bytes.len() - start < 15 {
+        return false;
+    }
+    let prefix = &bytes[start..start + 10];
+    let ok_prefix = prefix[..9].eq_ignore_ascii_case(b"languages")
+        && (prefix[9] == b'/' || prefix[9] == b'\\');
+    ok_prefix && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".json")
 }
 
 pub fn rb_lit_regex() -> &'static Regex {
@@ -88,6 +117,12 @@ pub fn rb_lit_regex() -> &'static Regex {
 }
 
 pub fn note_tag_regex(tag: &str) -> Regex {
+    if tag == "図鑑特徴" {
+        static ZUKAN: OnceLock<Regex> = OnceLock::new();
+        return ZUKAN
+            .get_or_init(|| Regex::new(r"(?s)<図鑑特徴[:：]([\s\S]*?)>").unwrap())
+            .clone();
+    }
     static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Regex>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap();
@@ -101,13 +136,23 @@ pub fn note_tag_regex(tag: &str) -> Regex {
 }
 
 pub fn is_comment_text(s: &str, src: &str) -> Option<&'static str> {
-    if !is_translatable(s, src) {
-        return None;
-    }
     static RISKY: OnceLock<Regex> = OnceLock::new();
     static WORD: OnceLock<Regex> = OnceLock::new();
-    let stripped = replace_esc(s, "");
+    let stripped = if may_have_esc(s) {
+        std::borrow::Cow::Owned(replace_esc(s, ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
     let t = stripped.trim();
+    let ok = match src {
+        "all" => !t.is_empty(),
+        "auto" => matches!(lang_info_fast(t).0, Some("ja" | "en")),
+        "ja" | "zh" => !t.is_empty() && is_ja(t),
+        _ => !t.is_empty(),
+    };
+    if !ok {
+        return None;
+    }
     if RISKY
         .get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]").unwrap())
         .is_match(t)
@@ -119,8 +164,8 @@ pub fn is_comment_text(s: &str, src: &str) -> Option<&'static str> {
         .find_iter(t)
         .count();
     let ja = is_ja(t);
-    let esc = stripped != s;
-    let non_latin = src == "all" && t.chars().any(|c| (c as u32) > 0x7f);
+    let esc = stripped.as_ref() != s;
+    let non_latin = src == "all" && !t.is_ascii();
     if !ja && !non_latin && words < 3 {
         return None;
     }
@@ -155,9 +200,11 @@ pub fn read_multi(list: &[Value], i: usize) -> Option<MultiScript> {
         return None;
     }
     let s = c.get("parameters")?.get(0)?.as_str()?;
+    if !s.contains(['"', '\'']) {
+        return None;
+    }
     let rest = rb_lit_regex()
-        .replace_all(s, |caps: &regex::Captures| " ".repeat(caps[0].len()))
-        .into_owned();
+        .replace_all(s, |caps: &regex::Captures| " ".repeat(caps[0].len()));
     let q_pos = rest.find(['"', '\''])?;
     if rest[..q_pos].contains('#') {
         return None;
@@ -220,9 +267,55 @@ pub struct VarRun {
     pub text: String,
 }
 
+/// Linear scanner matching `^(\s*)(["'])((?:(?!\2)[^\\]|\\[\s\S])*)\2(\s*)$`.
+pub fn parse_quoted_lit(s: &str) -> Option<(&str, char, &str, &str)> {
+    let lead_trimmed = s.trim_start();
+    let lead_len = s.len() - lead_trimmed.len();
+    let lead = &s[..lead_len];
+    let first = lead_trimmed.as_bytes().first().copied()?;
+    if first != b'"' && first != b'\'' {
+        return None;
+    }
+    let bytes = lead_trimmed.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 < bytes.len() {
+                let ch_len = lead_trimmed[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + ch_len;
+                continue;
+            }
+            return None;
+        }
+        if b == first {
+            let body = &lead_trimmed[1..i];
+            let trail = &lead_trimmed[i + 1..];
+            if trail.bytes().all(|c| c.is_ascii_whitespace())
+                || trail.chars().all(char::is_whitespace)
+            {
+                return Some((lead, first as char, body, trail));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn lit_fancy_regex() -> &'static FancyRegex {
     static RE: OnceLock<FancyRegex> = OnceLock::new();
-    RE.get_or_init(|| FancyRegex::new(r#"^(\s*)(["'])((?:(?!\2)[^\\]|\\[\s\S])*)\2(\s*)$"#).unwrap())
+    RE.get_or_init(|| {
+        FancyRegex::new(r#"^(\s*)(["'])((?:(?!\2)[^\\]|\\[\s\S])*)\2(\s*)$"#).unwrap()
+    })
+}
+
+fn expr_fast_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let pat = format!(r"^\s*(?:{})\s*$", ESC_FAST_PATTERN);
+        Regex::new(&pat).unwrap()
+    })
 }
 
 pub fn expr_fancy_regex() -> &'static FancyRegex {
@@ -233,7 +326,22 @@ pub fn expr_fancy_regex() -> &'static FancyRegex {
     })
 }
 
+#[inline]
+pub fn expr_matches(s: &str) -> bool {
+    if !may_have_esc(s) {
+        return false;
+    }
+    if !needs_fancy_esc(s) {
+        expr_fast_regex().is_match(s)
+    } else {
+        expr_fancy_regex().is_match(s).unwrap_or(false)
+    }
+}
+
 pub fn read_run(list: &[Value], i: usize) -> Option<VarRun> {
+    if i + 1 >= list.len() {
+        return None;
+    }
     let c0 = list.get(i)?;
     if c0.get("code")?.as_i64()? != 122 {
         return None;
@@ -262,14 +370,14 @@ pub fn read_run(list: &[Value], i: usize) -> Option<VarRun> {
         let Some(s) = p.get(4).and_then(Value::as_str) else {
             break;
         };
-        if let Ok(Some(cap)) = lit_fancy_regex().captures(s) {
+        if let Some((lead, q, body, trail)) = parse_quoted_lit(s) {
             pieces.push(RunPiece::Lit {
-                lead: cap[1].to_string(),
-                q: cap[2].chars().next().unwrap(),
-                body: cap[3].to_string(),
-                trail: cap[4].to_string(),
+                lead: lead.to_string(),
+                q,
+                body: body.to_string(),
+                trail: trail.to_string(),
             });
-        } else if expr_fancy_regex().is_match(s).unwrap_or(false) {
+        } else if expr_matches(s) {
             pieces.push(RunPiece::Expr(s.trim().to_string()));
         } else {
             break;
@@ -304,7 +412,11 @@ pub fn script_sentence(x: &str, src: &str) -> bool {
     static NON_LATIN: OnceLock<Regex> = OnceLock::new();
     static WORD: OnceLock<Regex> = OnceLock::new();
 
-    let stripped = replace_esc(x, "");
+    let stripped = if may_have_esc(x) {
+        std::borrow::Cow::Owned(replace_esc(x, ""))
+    } else {
+        std::borrow::Cow::Borrowed(x)
+    };
     let t = stripped.trim();
     if t.is_empty()
         || RISKY
@@ -313,19 +425,22 @@ pub fn script_sentence(x: &str, src: &str) -> bool {
     {
         return false;
     }
-    if BRACKET_KV
-        .get_or_init(|| Regex::new(r"^\[[^\]\n]*:[^\]\n]*\]$").unwrap())
-        .is_match(t)
+    if t.starts_with('[')
+        && BRACKET_KV
+            .get_or_init(|| Regex::new(r"^\[[^\]\n]*:[^\]\n]*\]$").unwrap())
+            .is_match(t)
     {
         return false;
     }
-    if !is_ja(t)
+    let ja = is_ja(t);
+    if !ja
         && (ASSET_ID
             .get_or_init(|| Regex::new(r"^[A-Za-z0-9_\-./\\#:]+$").unwrap())
             .is_match(t)
             || ASSET_EXT
                 .get_or_init(|| {
-                    Regex::new(r"(?i)\.(?:png|jpg|jpeg|ogg|wav|m4a|mp3|rb|json|txt|ttf|otf)\b").unwrap()
+                    Regex::new(r"(?i)\.(?:png|jpg|jpeg|ogg|wav|m4a|mp3|rb|json|txt|ttf|otf)\b")
+                        .unwrap()
                 })
                 .is_match(t))
     {
@@ -336,27 +451,27 @@ pub fn script_sentence(x: &str, src: &str) -> bool {
         .find_iter(t)
         .count();
     if src == "all" {
-        return is_ja(t)
+        return ja
             || NON_LATIN
                 .get_or_init(|| Regex::new(r"[^\x00-\x7f\p{P}\p{S}\p{Z}]").unwrap())
                 .is_match(t)
             || (t.chars().any(char::is_whitespace) && wc >= 2);
     }
-    (is_ja(t) || wc >= 3) && detect_lang(t) != Some("id")
+    (ja || wc >= 3) && lang_info_fast(t).0 != Some("id")
 }
 
 pub fn is_cmd(v: &Value) -> bool {
-    v.as_object()
-        .is_some_and(|o| o.get("code").is_some_and(Value::is_number) && o.get("parameters").is_some_and(Value::is_array))
+    v.as_object().is_some_and(|o| {
+        o.get("code").is_some_and(Value::is_number)
+            && o.get("parameters").is_some_and(Value::is_array)
+    })
 }
 
 pub fn is_cmd_map(j: &Value) -> bool {
     let Some(o) = j.as_object() else {
         return false;
     };
-    !o.is_empty()
-        && o.values()
-            .all(|v| v.as_array().is_some_and(|a| a.iter().all(is_cmd)))
+    !o.is_empty() && o.values().all(|v| v.as_array().is_some_and(|a| a.iter().all(is_cmd)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +496,35 @@ pub struct ExtractOptions {
     pub allow: Option<PluginAllow>,
     pub strict: bool,
     pub skip_keys: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Idx(usize),
+}
+
+fn format_path_buf(buf: &[PathSeg<'_>]) -> String {
+    let mut out = String::with_capacity(buf.len() * 8 + 2);
+    out.push('[');
+    for (i, seg) in buf.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match seg {
+            PathSeg::Idx(n) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{n}");
+            }
+            PathSeg::Key(s) => {
+                if let Ok(q) = serde_json::to_string(s) {
+                    out.push_str(&q);
+                }
+            }
+        }
+    }
+    out.push(']');
+    out
 }
 
 pub fn extract_file(path: &str, json: &Value, opts: &ExtractOptions) -> Vec<ExtractedEntry> {
@@ -409,27 +553,107 @@ pub fn extract_file_with_stats(
     }
 
     impl<'a> Extractor<'a> {
-        fn add(&mut self, p: Vec<Value>, kind: &str, category: &str, original: &str, meta: Value, line_count: usize) {
+        fn add_buf(
+            &mut self,
+            p: &[PathSeg<'_>],
+            kind: &str,
+            category: &str,
+            original: &str,
+            meta: Value,
+            line_count: usize,
+        ) {
             if self.opts.skip_keys && key_only(original) {
                 if let Some(sk) = self.skipped.as_deref_mut() {
                     *sk += 1;
                 }
                 return;
             }
-            if !is_translatable(original, self.src) {
+            let stripped = if may_have_esc(original) {
+                std::borrow::Cow::Owned(replace_esc(original, ""))
+            } else {
+                std::borrow::Cow::Borrowed(original)
+            };
+            let trimmed = stripped.trim();
+            let translatable = match self.src {
+                "all" => !trimmed.is_empty(),
+                "auto" => matches!(lang_info_fast(trimmed).0, Some("ja" | "en")),
+                "ja" | "zh" => !trimmed.is_empty() && is_ja(trimmed),
+                _ => !trimmed.is_empty(),
+            };
+            if !translatable {
                 return;
             }
-            if self.opts.strict && !lang_allowed(original, self.src, self.stats.as_deref_mut()) {
+            if self.opts.strict && !lang_allowed_stripped(trimmed, self.src, self.stats.as_deref_mut()) {
                 return;
             }
-            let stripped = replace_esc(original, "");
             let source = match self.src {
-                "auto" => detect_lang(stripped.trim()).unwrap_or("").to_string(),
+                "auto" => lang_info_fast(trimmed).0.unwrap_or("").to_string(),
                 "all" => {
                     if is_ja(original) {
                         "ja".to_string()
                     } else {
-                        detect_lang(stripped.trim()).unwrap_or("all").to_string()
+                        lang_info_fast(trimmed).0.unwrap_or("all").to_string()
+                    }
+                }
+                other => other.to_string(),
+            };
+            let order = self.out.len();
+            self.out.push(ExtractedEntry {
+                file: self.path.to_string(),
+                path: format_path_buf(p),
+                kind: kind.to_string(),
+                category: category.to_string(),
+                original: original.to_string(),
+                translation: String::new(),
+                status: "pending".to_string(),
+                order,
+                line_count,
+                meta,
+                source,
+                error: String::new(),
+            });
+        }
+
+        fn add_val_path(
+            &mut self,
+            p: Vec<Value>,
+            kind: &str,
+            category: &str,
+            original: &str,
+            meta: Value,
+            line_count: usize,
+        ) {
+            if self.opts.skip_keys && key_only(original) {
+                if let Some(sk) = self.skipped.as_deref_mut() {
+                    *sk += 1;
+                }
+                return;
+            }
+            let stripped = if may_have_esc(original) {
+                std::borrow::Cow::Owned(replace_esc(original, ""))
+            } else {
+                std::borrow::Cow::Borrowed(original)
+            };
+            let trimmed = stripped.trim();
+            let translatable = match self.src {
+                "all" => !trimmed.is_empty(),
+                "auto" => matches!(lang_info_fast(trimmed).0, Some("ja" | "en")),
+                "ja" | "zh" => !trimmed.is_empty() && is_ja(trimmed),
+                _ => !trimmed.is_empty(),
+            };
+            if !translatable {
+                return;
+            }
+            if self.opts.strict && !lang_allowed_stripped(trimmed, self.src, self.stats.as_deref_mut()) {
+                return;
+            }
+            let source = match self.src {
+                "auto" => lang_info_fast(trimmed).0.unwrap_or("").to_string(),
+                "all" => {
+                    if is_ja(original) {
+                        "ja".to_string()
+                    } else {
+                        lang_info_fast(trimmed).0.unwrap_or("all").to_string()
                     }
                 }
                 other => other.to_string(),
@@ -451,29 +675,33 @@ pub fn extract_file_with_stats(
             });
         }
 
-        fn script_lits(&mut self, s: &str, p: &[Value]) {
+        fn script_lits(&mut self, s: &str, p: &mut Vec<PathSeg<'_>>) {
+            if !s.contains(['"', '\'']) {
+                return;
+            }
             for (n, cap) in rb_lit_regex().captures_iter(s).enumerate() {
                 let raw = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
                 if script_sentence(raw, self.src) {
                     let trimmed = raw.trim();
                     let lead_len = raw.len() - raw.trim_start().len();
                     let trail_len = raw.trim_end().len();
-                    let mut lp = p.to_vec();
-                    lp.push(json!("#s"));
-                    lp.push(json!(n));
-                    self.add(
-                        lp,
+                    p.push(PathSeg::Key("#s"));
+                    p.push(PathSeg::Idx(n));
+                    self.add_buf(
+                        p,
                         "field",
                         "script-teks",
                         trimmed,
                         json!({ "lead": &raw[..lead_len], "trail": &raw[trail_len..] }),
                         1,
                     );
+                    p.pop();
+                    p.pop();
                 }
             }
         }
 
-        fn scan_list(&mut self, list_val: Option<&Value>, p: &[Value]) {
+        fn scan_list<'b>(&mut self, list_val: Option<&'b Value>, p: &mut Vec<PathSeg<'b>>) {
             let Some(list) = list_val.and_then(Value::as_array) else {
                 return;
             };
@@ -488,11 +716,13 @@ pub fn extract_file_with_stats(
                     let body = if code == 101 { 401 } else { 405 };
                     if code == 101 {
                         if let Some(sp) = get_p(4).and_then(Value::as_str) {
-                            let mut lp = p.to_vec();
-                            lp.push(json!(i));
-                            lp.push(json!("parameters"));
-                            lp.push(json!(4));
-                            self.add(lp, "speaker", "speaker", sp, json!({}), 1);
+                            p.push(PathSeg::Idx(i));
+                            p.push(PathSeg::Key("parameters"));
+                            p.push(PathSeg::Idx(4));
+                            self.add_buf(p, "speaker", "speaker", sp, json!({}), 1);
+                            p.pop();
+                            p.pop();
+                            p.pop();
                         }
                     }
                     let mut lines = Vec::new();
@@ -510,49 +740,56 @@ pub fn extract_file_with_stats(
                     if !lines.is_empty() {
                         let speaker = get_p(4).and_then(Value::as_str).unwrap_or("");
                         let face = get_p(0).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-                        let mut lp = p.to_vec();
-                        lp.push(json!(i));
-                        self.add(
-                            lp,
+                        p.push(PathSeg::Idx(i));
+                        self.add_buf(
+                            p,
                             "block",
                             if body == 401 { "dialog" } else { "scroll" },
                             &lines.join("\n"),
                             json!({ "speaker": speaker, "face": face }),
                             lines.len(),
                         );
+                        p.pop();
                     }
                     i = j;
                     continue;
                 } else if code == 102 {
                     if let Some(choices) = get_p(0).and_then(Value::as_array) {
+                        p.push(PathSeg::Idx(i));
+                        p.push(PathSeg::Key("parameters"));
+                        p.push(PathSeg::Idx(0));
                         for (k, t) in choices.iter().enumerate() {
                             if let Some(ts) = t.as_str() {
-                                let mut lp = p.to_vec();
-                                lp.push(json!(i));
-                                lp.push(json!("parameters"));
-                                lp.push(json!(0));
-                                lp.push(json!(k));
-                                self.add(lp, "choice", "choice", ts, json!({}), 1);
+                                p.push(PathSeg::Idx(k));
+                                self.add_buf(p, "choice", "choice", ts, json!({}), 1);
+                                p.pop();
                             }
                         }
+                        p.pop();
+                        p.pop();
+                        p.pop();
                     }
                 } else if code == 108 || code == 408 {
                     if let Some(s) = get_p(0).and_then(Value::as_str) {
                         if let Some(cat) = is_comment_text(s, self.src) {
-                            let mut lp = p.to_vec();
-                            lp.push(json!(i));
-                            lp.push(json!("parameters"));
-                            lp.push(json!(0));
-                            self.add(lp, "field", cat, s, json!({}), 1);
+                            p.push(PathSeg::Idx(i));
+                            p.push(PathSeg::Key("parameters"));
+                            p.push(PathSeg::Idx(0));
+                            self.add_buf(p, "field", cat, s, json!({}), 1);
+                            p.pop();
+                            p.pop();
+                            p.pop();
                         }
                     }
                 } else if matches!(code, 320 | 324 | 325) {
                     if let Some(s) = get_p(1).and_then(Value::as_str) {
-                        let mut lp = p.to_vec();
-                        lp.push(json!(i));
-                        lp.push(json!("parameters"));
-                        lp.push(json!(1));
-                        self.add(lp, "field", "actorname", s, json!({}), 1);
+                        p.push(PathSeg::Idx(i));
+                        p.push(PathSeg::Key("parameters"));
+                        p.push(PathSeg::Idx(1));
+                        self.add_buf(p, "field", "actorname", s, json!({}), 1);
+                        p.pop();
+                        p.pop();
+                        p.pop();
                     }
                 } else if code == 357 && !self.a_mz.is_empty() {
                     if let (Some(plug), Some(cmd), Some(args)) = (
@@ -560,18 +797,21 @@ pub fn extract_file_with_stats(
                         get_p(1).and_then(Value::as_str),
                         get_p(3).and_then(Value::as_object),
                     ) {
+                        p.push(PathSeg::Idx(i));
+                        p.push(PathSeg::Key("parameters"));
+                        p.push(PathSeg::Idx(3));
                         for (k, v) in args {
                             if let Some(vs) = v.as_str() {
                                 if !looks_struct(vs) && self.a_mz.contains(&format!("{plug}.{cmd}.{k}")) {
-                                    let mut lp = p.to_vec();
-                                    lp.push(json!(i));
-                                    lp.push(json!("parameters"));
-                                    lp.push(json!(3));
-                                    lp.push(json!(k));
-                                    self.add(lp, "field", "plugin", vs, json!({}), 1);
+                                    p.push(PathSeg::Key(k.as_str()));
+                                    self.add_buf(p, "field", "plugin", vs, json!({}), 1);
+                                    p.pop();
                                 }
                             }
                         }
+                        p.pop();
+                        p.pop();
+                        p.pop();
                     }
                 } else if code == 356 && !self.a_mv.is_empty() {
                     if let Some(s) = get_p(0).and_then(Value::as_str) {
@@ -585,54 +825,65 @@ pub fn extract_file_with_stats(
                             let rest = &cap[2];
                             if self.a_mv.contains(cmd) {
                                 let body = MV_TAIL_NUM
-                                    .get_or_init(|| Regex::new(r"(?s)^([\s\S]*?\S)((?:\s+[-+]?\d+(?:\.\d+)?)+)\s*$").unwrap())
+                                    .get_or_init(|| {
+                                        Regex::new(r"(?s)^([\s\S]*?\S)((?:\s+[-+]?\d+(?:\.\d+)?)+)\s*$")
+                                            .unwrap()
+                                    })
                                     .captures(rest)
                                     .map(|tc| tc[1].to_string())
                                     .unwrap_or_else(|| rest.to_string());
                                 let prefix = &s[..s.len() - rest.len()];
                                 let suffix = &rest[body.len()..];
-                                let mut lp = p.to_vec();
-                                lp.push(json!(i));
-                                lp.push(json!("parameters"));
-                                lp.push(json!(0));
-                                self.add(
-                                    lp,
+                                p.push(PathSeg::Idx(i));
+                                p.push(PathSeg::Key("parameters"));
+                                p.push(PathSeg::Idx(0));
+                                self.add_buf(
+                                    p,
                                     "field",
                                     "plugin",
                                     &body,
                                     json!({ "prefix": prefix, "suffix": suffix }),
                                     1,
                                 );
+                                p.pop();
+                                p.pop();
+                                p.pop();
                             }
                         }
                     }
                 } else if code == 355 || code == 655 {
                     if let Some(s) = get_p(0).and_then(Value::as_str) {
-                        let mut lp = p.to_vec();
-                        lp.push(json!(i));
-                        lp.push(json!("parameters"));
-                        lp.push(json!(0));
-                        self.script_lits(s, &lp);
-                        if let Some(ml) = read_multi(list, i) {
-                            let joined = ml.segs.join("\n");
-                            let trimmed = joined.trim();
-                            if !trimmed.is_empty() && script_sentence(trimmed, self.src) {
-                                let lead_len = joined.len() - joined.trim_start().len();
-                                let trail_len = joined.trim_end().len();
-                                let mut mp = p.to_vec();
-                                mp.push(json!(i));
-                                mp.push(json!("#ml"));
-                                mp.push(json!(ml.n));
-                                self.add(
-                                    mp,
-                                    "field",
-                                    "script-multi",
-                                    trimmed,
-                                    json!({ "lead": &joined[..lead_len], "trail": &joined[trail_len..] }),
-                                    1,
-                                );
-                                i += ml.n;
-                                continue;
+                        if s.contains(['"', '\'']) {
+                            p.push(PathSeg::Idx(i));
+                            p.push(PathSeg::Key("parameters"));
+                            p.push(PathSeg::Idx(0));
+                            self.script_lits(s, p);
+                            p.pop();
+                            p.pop();
+                            p.pop();
+                            if let Some(ml) = read_multi(list, i) {
+                                let joined = ml.segs.join("\n");
+                                let trimmed = joined.trim();
+                                if !trimmed.is_empty() && script_sentence(trimmed, self.src) {
+                                    let lead_len = joined.len() - joined.trim_start().len();
+                                    let trail_len = joined.trim_end().len();
+                                    p.push(PathSeg::Idx(i));
+                                    p.push(PathSeg::Key("#ml"));
+                                    p.push(PathSeg::Idx(ml.n));
+                                    self.add_buf(
+                                        p,
+                                        "field",
+                                        "script-multi",
+                                        trimmed,
+                                        json!({ "lead": &joined[..lead_len], "trail": &joined[trail_len..] }),
+                                        1,
+                                    );
+                                    p.pop();
+                                    p.pop();
+                                    p.pop();
+                                    i += ml.n;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -643,27 +894,33 @@ pub fn extract_file_with_stats(
                             if !trimmed.is_empty() && script_sentence(trimmed, self.src) {
                                 let lead_len = rn.text.len() - rn.text.trim_start().len();
                                 let trail_len = rn.text.trim_end().len();
-                                let mut rp = p.to_vec();
-                                rp.push(json!(i));
-                                rp.push(json!("#run"));
-                                rp.push(json!(rn.n));
-                                self.add(
-                                    rp,
+                                p.push(PathSeg::Idx(i));
+                                p.push(PathSeg::Key("#run"));
+                                p.push(PathSeg::Idx(rn.n));
+                                self.add_buf(
+                                    p,
                                     "field",
                                     "script-multi",
                                     trimmed,
                                     json!({ "lead": &rn.text[..lead_len], "trail": &rn.text[trail_len..] }),
                                     1,
                                 );
+                                p.pop();
+                                p.pop();
+                                p.pop();
                                 i += rn.n;
                                 continue;
                             }
                         }
-                        let mut lp = p.to_vec();
-                        lp.push(json!(i));
-                        lp.push(json!("parameters"));
-                        lp.push(json!(4));
-                        self.script_lits(s, &lp);
+                        if s.contains(['"', '\'']) {
+                            p.push(PathSeg::Idx(i));
+                            p.push(PathSeg::Key("parameters"));
+                            p.push(PathSeg::Idx(4));
+                            self.script_lits(s, p);
+                            p.pop();
+                            p.pop();
+                            p.pop();
+                        }
                     }
                 }
 
@@ -671,22 +928,22 @@ pub fn extract_file_with_stats(
             }
         }
 
-        fn walk_sys(&mut self, v: &Value, p: Vec<Value>) {
+        fn walk_sys<'b>(&mut self, v: &'b Value, p: &mut Vec<PathSeg<'b>>) {
             match v {
-                Value::String(s) => self.add(p, "field", "system", s, json!({}), 1),
+                Value::String(s) => self.add_buf(p, "field", "system", s, json!({}), 1),
                 Value::Array(arr) => {
                     for (i, x) in arr.iter().enumerate() {
-                        let mut np = p.clone();
-                        np.push(json!(i));
-                        self.walk_sys(x, np);
+                        p.push(PathSeg::Idx(i));
+                        self.walk_sys(x, p);
+                        p.pop();
                     }
                 }
                 Value::Object(map) => {
                     for (k, x) in map {
                         if !k.starts_with("__") {
-                            let mut np = p.clone();
-                            np.push(json!(k));
-                            self.walk_sys(x, np);
+                            p.push(PathSeg::Key(k.as_str()));
+                            self.walk_sys(x, p);
+                            p.pop();
                         }
                     }
                 }
@@ -694,21 +951,27 @@ pub fn extract_file_with_stats(
             }
         }
 
-        fn scan_pages(&mut self, pg: Option<&Value>, p: &[Value]) {
+        fn scan_pages<'b>(&mut self, pg: Option<&'b Value>, p: &mut Vec<PathSeg<'b>>) {
             let Some(arr) = pg.and_then(Value::as_array) else {
                 return;
             };
+            p.push(PathSeg::Key("pages"));
             for (pi, pa) in arr.iter().enumerate() {
-                let mut lp = p.to_vec();
-                lp.push(json!("pages"));
-                lp.push(json!(pi));
-                lp.push(json!("list"));
-                self.scan_list(pa.get("list"), &lp);
+                p.push(PathSeg::Idx(pi));
+                p.push(PathSeg::Key("list"));
+                self.scan_list(pa.get("list"), p);
+                p.pop();
+                p.pop();
             }
+            p.pop();
         }
     }
 
-    let src = if opts.src.is_empty() { "ja" } else { opts.src.as_str() };
+    let src = if opts.src.is_empty() {
+        "ja"
+    } else {
+        opts.src.as_str()
+    };
     let (a_mz, a_mv, a_param, a_auto, a_skip) = allow_sets(opts.allow.as_ref());
     let file_name = path.rsplit('/').next().unwrap_or(path);
     let base = file_name
@@ -717,7 +980,7 @@ pub fn extract_file_with_stats(
         .or_else(|| file_name.strip_suffix(".rvdata2"))
         .or_else(|| file_name.strip_suffix(".RVDATA2"))
         .unwrap_or(file_name);
-    let ace = file_name.to_lowercase().ends_with(".rvdata2");
+    let ace = file_name.len() >= 8 && file_name[file_name.len() - 8..].eq_ignore_ascii_case(".rvdata2");
 
     let mut ex = Extractor {
         path,
@@ -734,37 +997,40 @@ pub fn extract_file_with_stats(
     };
 
     static MAP_RE: OnceLock<Regex> = OnceLock::new();
+    let mut pbuf: Vec<PathSeg<'_>> = Vec::with_capacity(12);
     if is_lang_path(path) {
-        fn walk_lang(ex: &mut Extractor<'_>, v: &Value, p: Vec<Value>, cat: &str) {
+        fn walk_lang<'b>(ex: &mut Extractor<'_>, v: &'b Value, p: &mut Vec<PathSeg<'b>>, cat: &str) {
             match v {
-                Value::String(s) => ex.add(p, "field", cat, s, json!({}), 1),
+                Value::String(s) => ex.add_buf(p, "field", cat, s, json!({}), 1),
                 Value::Array(arr) => {
                     for (i, x) in arr.iter().enumerate() {
-                        let mut np = p.clone();
-                        np.push(json!(i));
-                        walk_lang(ex, x, np, cat);
+                        p.push(PathSeg::Idx(i));
+                        walk_lang(ex, x, p, cat);
+                        p.pop();
                     }
                 }
                 Value::Object(map) => {
                     for (k, x) in map {
-                        let mut np = p.clone();
-                        np.push(json!(k));
-                        walk_lang(ex, x, np, cat);
+                        p.push(PathSeg::Key(k.as_str()));
+                        walk_lang(ex, x, p, cat);
+                        p.pop();
                     }
                 }
                 _ => {}
             }
         }
         match json_val {
-            Value::Array(_) => walk_lang(&mut ex, json_val, Vec::new(), "lang:umum"),
+            Value::Array(_) => walk_lang(&mut ex, json_val, &mut pbuf, "lang:umum"),
             Value::Object(map) => {
                 for (k, v) in map {
                     let cat = if v.is_string() {
-                        "lang:umum".to_string()
+                        std::borrow::Cow::Borrowed("lang:umum")
                     } else {
-                        format!("lang:{k}")
+                        std::borrow::Cow::Owned(format!("lang:{k}"))
                     };
-                    walk_lang(&mut ex, v, vec![json!(k)], &cat);
+                    pbuf.push(PathSeg::Key(k.as_str()));
+                    walk_lang(&mut ex, v, &mut pbuf, &cat);
+                    pbuf.pop();
                 }
             }
             _ => {}
@@ -772,44 +1038,64 @@ pub fn extract_file_with_stats(
     } else if base == "System" {
         for k in ["gameTitle", "currencyUnit", "game_title", "currency_unit"] {
             if let Some(s) = json_val.get(k).and_then(Value::as_str) {
-                ex.add(vec![json!(k)], "field", "system", s, json!({}), 1);
+                pbuf.push(PathSeg::Key(k));
+                ex.add_buf(&pbuf, "field", "system", s, json!({}), 1);
+                pbuf.pop();
             }
         }
         if let Some(terms) = json_val.get("terms") {
-            ex.walk_sys(terms, vec![json!("terms")]);
+            pbuf.push(PathSeg::Key("terms"));
+            ex.walk_sys(terms, &mut pbuf);
+            pbuf.pop();
         }
         for k in if ace { SYS_LISTS_ACE } else { SYS_LISTS } {
             if let Some(arr) = json_val.get(*k) {
                 if arr.is_array() {
-                    ex.walk_sys(arr, vec![json!(*k)]);
+                    pbuf.push(PathSeg::Key(k));
+                    ex.walk_sys(arr, &mut pbuf);
+                    pbuf.pop();
                 }
             }
         }
     } else if MAP_RE.get_or_init(|| Regex::new(r"^Map\d+$").unwrap()).is_match(base) {
         let dk = if ace { "display_name" } else { "displayName" };
         if let Some(s) = json_val.get(dk).and_then(Value::as_str) {
-            ex.add(vec![json!(dk)], "field", "map", s, json!({}), 1);
+            pbuf.push(PathSeg::Key(dk));
+            ex.add_buf(&pbuf, "field", "map", s, json!({}), 1);
+            pbuf.pop();
         }
         if ace {
             if let Some(ev_map) = json_val.get("events").and_then(Value::as_object) {
+                pbuf.push(PathSeg::Key("events"));
                 for (k, ev) in ev_map {
                     if !k.starts_with("__") {
-                        ex.scan_pages(ev.get("pages"), &[json!("events"), json!(k)]);
+                        pbuf.push(PathSeg::Key(k.as_str()));
+                        ex.scan_pages(ev.get("pages"), &mut pbuf);
+                        pbuf.pop();
                     }
                 }
+                pbuf.pop();
             }
         } else if let Some(evs) = json_val.get("events").and_then(Value::as_array) {
+            pbuf.push(PathSeg::Key("events"));
             for (ei, ev) in evs.iter().enumerate() {
                 if !ev.is_null() {
-                    ex.scan_pages(ev.get("pages"), &[json!("events"), json!(ei)]);
+                    pbuf.push(PathSeg::Idx(ei));
+                    ex.scan_pages(ev.get("pages"), &mut pbuf);
+                    pbuf.pop();
                 }
             }
+            pbuf.pop();
         }
     } else if base == "CommonEvents" {
         if let Some(arr) = json_val.as_array() {
             for (i, ev) in arr.iter().enumerate() {
                 if !ev.is_null() {
-                    ex.scan_list(ev.get("list"), &[json!(i), json!("list")]);
+                    pbuf.push(PathSeg::Idx(i));
+                    pbuf.push(PathSeg::Key("list"));
+                    ex.scan_list(ev.get("list"), &mut pbuf);
+                    pbuf.pop();
+                    pbuf.pop();
                 }
             }
         }
@@ -817,19 +1103,23 @@ pub fn extract_file_with_stats(
         if let Some(arr) = json_val.as_array() {
             for (i, t) in arr.iter().enumerate() {
                 if !t.is_null() {
-                    ex.scan_pages(t.get("pages"), &[json!(i)]);
+                    pbuf.push(PathSeg::Idx(i));
+                    ex.scan_pages(t.get("pages"), &mut pbuf);
+                    pbuf.pop();
                 }
             }
         }
     } else if is_cmd_map(json_val) {
         if let Some(map) = json_val.as_object() {
             for (k, v) in map {
-                let kp = if k.chars().all(|c| c.is_ascii_digit()) && !k.is_empty() {
-                    json!(k.parse::<u64>().unwrap_or(0))
+                let seg = if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
+                    PathSeg::Idx(k.parse::<usize>().unwrap_or(0))
                 } else {
-                    json!(k)
+                    PathSeg::Key(k.as_str())
                 };
-                ex.scan_list(Some(v), &[kp]);
+                pbuf.push(seg);
+                ex.scan_list(Some(v), &mut pbuf);
+                pbuf.pop();
             }
         }
     } else if base == "plugins" || file_name.eq_ignore_ascii_case("plugins.js") {
@@ -844,6 +1134,8 @@ pub fn extract_file_with_stats(
                 let Some(params) = pl.get("parameters").and_then(Value::as_object) else {
                     continue;
                 };
+                pbuf.push(PathSeg::Idx(i));
+                pbuf.push(PathSeg::Key("parameters"));
                 for (k, v) in params {
                     let Some(vs) = v.as_str() else {
                         continue;
@@ -853,25 +1145,32 @@ pub fn extract_file_with_stats(
                         && (ex.a_param.contains(&fq)
                             || (ex.a_auto && !ex.a_skip.contains(&fq) && auto_param(k, vs, ex.src)))
                     {
-                        ex.add(
-                            vec![json!(i), json!("parameters"), json!(k)],
-                            "field",
-                            "plugin",
+                        pbuf.push(PathSeg::Key(k.as_str()));
+                        ex.add_buf(&pbuf, "field", "plugin", vs, json!({}), 1);
+                        pbuf.pop();
+                    } else if ex.a_auto
+                        && looks_struct(vs)
+                        && !ex.a_skip.contains(&fq)
+                        && !param_risky_key(k)
+                    {
+                        for lf in nested_leaves(
                             vs,
-                            json!({}),
-                            1,
-                        );
-                    } else if ex.a_auto && looks_struct(vs) && !ex.a_skip.contains(&fq) && !is_param_risky_wrap(k) {
-                        for lf in nested_leaves(vs, &[json!(i), json!("parameters"), json!(k)], ex.src, 0, Some(k)) {
+                            &[json!(i), json!("parameters"), json!(k)],
+                            ex.src,
+                            0,
+                            Some(k),
+                        ) {
                             let meta = if lf.quoted {
                                 json!({ "quoted": true })
                             } else {
                                 json!({})
                             };
-                            ex.add(lf.path, "field", "plugin", &lf.text, meta, 1);
+                            ex.add_val_path(lf.path, "field", "plugin", &lf.text, meta, 1);
                         }
                     }
                 }
+                pbuf.pop();
+                pbuf.pop();
             }
         }
     } else if let Some(fields) = db_fields(base) {
@@ -880,23 +1179,33 @@ pub fn extract_file_with_stats(
                 if it.is_null() {
                     continue;
                 }
+                pbuf.push(PathSeg::Idx(i));
                 for f in fields {
                     if let Some(s) = it.get(*f).and_then(Value::as_str) {
-                        ex.add(vec![json!(i), json!(*f)], "field", &db_cat(base, f), s, json!({}), 1);
+                        pbuf.push(PathSeg::Key(f));
+                        ex.add_buf(&pbuf, "field", &db_cat(base, f), s, json!({}), 1);
+                        pbuf.pop();
                     }
                 }
                 if let Some(note) = it.get("note").and_then(Value::as_str) {
                     if note.contains('<') {
+                        pbuf.push(PathSeg::Key("note"));
                         for tag in NOTE_TAGS {
                             let re = note_tag_regex(tag);
+                            pbuf.push(PathSeg::Key(tag));
                             for (n, cap) in re.captures_iter(note).enumerate() {
                                 let raw = &cap[1];
                                 let lead_len = raw.len() - raw.trim_start().len();
                                 let trail_len = raw.trim_end().len();
-                                let trimmed = raw.trim().replace("\r\n", "\n");
                                 let crlf = raw.contains("\r\n");
-                                ex.add(
-                                    vec![json!(i), json!("note"), json!(*tag), json!(n)],
+                                let trimmed = if crlf {
+                                    std::borrow::Cow::Owned(raw.trim().replace("\r\n", "\n"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(raw.trim())
+                                };
+                                pbuf.push(PathSeg::Idx(n));
+                                ex.add_buf(
+                                    &pbuf,
                                     "field",
                                     "note-tag",
                                     &trimmed,
@@ -907,24 +1216,19 @@ pub fn extract_file_with_stats(
                                     }),
                                     1,
                                 );
+                                pbuf.pop();
                             }
+                            pbuf.pop();
                         }
+                        pbuf.pop();
                     }
                 }
+                pbuf.pop();
             }
         }
     }
 
     ex.out
-}
-
-fn is_param_risky_wrap(k: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)file|folder|path|image|picture|pict\b|movie|video|sound|bgm|bgs|script|formula|condition|eval|regex|symbol|\btag\b|notetag|meta|\burl\b|font|event\s*name|eventname|plugin\s*command").unwrap()
-    })
-    .is_match(k)
-        && !k.to_lowercase().contains("description")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -968,16 +1272,28 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
         if x.trim().is_empty() {
             return false;
         }
-        let stripped = replace_esc(x, "");
+        let stripped = if may_have_esc(x) {
+            std::borrow::Cow::Owned(replace_esc(x, ""))
+        } else {
+            std::borrow::Cow::Borrowed(x)
+        };
         let t = stripped.trim();
         !t.is_empty()
-            && !RISKY.get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]").unwrap()).is_match(t)
-            && (is_ja(t) || WORD.get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap()).find_iter(t).count() >= 3)
-            && detect_lang(t) != Some("id")
+            && !RISKY
+                .get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]").unwrap())
+                .is_match(t)
+            && (is_ja(t)
+                || WORD
+                    .get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap())
+                    .find_iter(t)
+                    .count()
+                    >= 3)
+            && lang_info_fast(t).0 != Some("id")
     }
 
-    fn note(groups: &mut HashMap<String, GapGroup>, label: String, t: &str) {
-        let g = groups.entry(label).or_default();
+    fn note(groups: &mut HashMap<String, GapGroup>, label_fn: impl FnOnce() -> String, t: &str) {
+        let lbl = label_fn();
+        let g = groups.entry(lbl).or_default();
         g.n += 1;
         if g.samples.len() < 2 {
             let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1013,16 +1329,28 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
         )
     }
 
-    fn is_asset_path_lit(s: &str) -> bool {
-        let low = s.to_lowercase();
-        low.starts_with("audio/")
-            || low.starts_with("graphics/")
-            || low.starts_with("img/")
-            || low.starts_with("movies/")
-            || low.starts_with("fonts/")
+    #[inline]
+    fn starts_ci(s: &str, prefix: &str) -> bool {
+        s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
     }
 
-    fn walk(v: &Value, key: &str, cmd_code: Option<i64>, base: &str, covered: &HashSet<String>, groups: &mut HashMap<String, GapGroup>) {
+    #[inline]
+    fn is_asset_path_lit(s: &str) -> bool {
+        starts_ci(s, "audio/")
+            || starts_ci(s, "graphics/")
+            || starts_ci(s, "img/")
+            || starts_ci(s, "movies/")
+            || starts_ci(s, "fonts/")
+    }
+
+    fn walk(
+        v: &Value,
+        key: &str,
+        cmd_code: Option<i64>,
+        base: &str,
+        covered: &HashSet<String>,
+        groups: &mut HashMap<String, GapGroup>,
+    ) {
         match v {
             Value::String(s) => {
                 if covered.contains(s.trim()) {
@@ -1030,10 +1358,21 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                 }
                 if let Some(code) = cmd_code {
                     if code == 355 || code == 655 {
+                        if !s.contains(['"', '\'']) {
+                            return;
+                        }
                         for cap in rb_lit_regex().captures_iter(s) {
                             let t = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str().trim();
-                            if !t.is_empty() && !is_asset_path_lit(t) && sentence(t) && !covered.contains(t) {
-                                note(groups, format!("kode {code} ({})", code_name(code)), t);
+                            if !t.is_empty()
+                                && !is_asset_path_lit(t)
+                                && !covered.contains(t)
+                                && sentence(t)
+                            {
+                                note(
+                                    groups,
+                                    || format!("kode {code} ({})", code_name(code)),
+                                    t,
+                                );
                             }
                         }
                         return;
@@ -1071,11 +1410,14 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                     return;
                 }
                 if sentence(s) {
-                    let lbl = match cmd_code {
-                        Some(code) => format!("kode {code} ({})", code_name(code)),
-                        None => format!("{base}.{key}"),
-                    };
-                    note(groups, lbl, s);
+                    note(
+                        groups,
+                        || match cmd_code {
+                            Some(code) => format!("kode {code} ({})", code_name(code)),
+                            None => format!("{base}.{key}"),
+                        },
+                        s,
+                    );
                 }
             }
             Value::Array(arr) => {
@@ -1107,7 +1449,7 @@ pub fn scan_gaps(path: &str, json_val: &Value, covered: &HashSet<String>) -> Vec
                             continue;
                         }
                     }
-                    let nk = if !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) {
+                    let nk = if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
                         key
                     } else {
                         k.as_str()
@@ -1160,15 +1502,27 @@ pub fn scan_scripts(bytes: &[u8]) -> Result<ScriptsDiag, RpgtlError> {
     let sentence = |x: &str| {
         static RISKY: OnceLock<Regex> = OnceLock::new();
         static WORD: OnceLock<Regex> = OnceLock::new();
-        let stripped = replace_esc(x, "");
+        let stripped = if may_have_esc(x) {
+            std::borrow::Cow::Owned(replace_esc(x, ""))
+        } else {
+            std::borrow::Cow::Borrowed(x)
+        };
         let t = stripped.trim();
         !t.is_empty()
-            && !RISKY.get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]").unwrap()).is_match(t)
-            && (is_ja(t) || WORD.get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap()).find_iter(t).count() >= 3)
-            && detect_lang(t) != Some("id")
+            && !RISKY
+                .get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]").unwrap())
+                .is_match(t)
+            && (is_ja(t)
+                || WORD
+                    .get_or_init(|| Regex::new(r"[A-Za-z']+").unwrap())
+                    .find_iter(t)
+                    .count()
+                    >= 3)
+            && lang_info_fast(t).0 != Some("id")
     };
 
     let mut found = Vec::new();
+    let mut raw = Vec::new();
     for e in arr {
         let Some(parts) = e.as_array() else {
             continue;
@@ -1179,16 +1533,15 @@ pub fn scan_scripts(bytes: &[u8]) -> Result<ScriptsDiag, RpgtlError> {
         let Ok(compressed) = B64.decode(b64_code) else {
             continue;
         };
+        raw.clear();
         let mut decoder = ZlibDecoder::new(compressed.as_slice());
-        let mut code = String::new();
-        if decoder.read_to_string(&mut code).is_err() {
-            let mut raw = Vec::new();
-            let mut dec2 = ZlibDecoder::new(compressed.as_slice());
-            if dec2.read_to_end(&mut raw).is_err() {
-                continue;
-            }
-            code = String::from_utf8_lossy(&raw).into_owned();
+        if decoder.read_to_end(&mut raw).is_err() {
+            continue;
         }
+        let code: std::borrow::Cow<'_, str> = match std::str::from_utf8(&raw) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&raw),
+        };
         let mut n = 0u32;
         let mut in_block = false;
         let mut samples = Vec::new();
@@ -1202,7 +1555,7 @@ pub fn scan_scripts(bytes: &[u8]) -> Result<ScriptsDiag, RpgtlError> {
                 in_block = false;
                 continue;
             }
-            if in_block || line.trim_start().starts_with('#') {
+            if in_block || line.trim_start().starts_with('#') || !line.contains(['"', '\'']) {
                 continue;
             }
             for cap in rb_lit_regex().captures_iter(line) {
@@ -1237,6 +1590,3 @@ pub fn scan_scripts(bytes: &[u8]) -> Result<ScriptsDiag, RpgtlError> {
         hits,
     })
 }
-
-#[allow(dead_code)]
-fn _unused_map_guard(_m: Map<String, Value>) {}

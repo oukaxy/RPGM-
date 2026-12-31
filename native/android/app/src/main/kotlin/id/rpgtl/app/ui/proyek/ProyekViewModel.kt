@@ -42,10 +42,6 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
     val runningProjectId: String?
         get() = app.coordinator.runningProjectId()
 
-    init {
-        refresh()
-    }
-
     fun setSrcLang(src: String) {
         _state.update { it.copy(srcLang = src) }
     }
@@ -104,6 +100,7 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 app.engine.deleteProject(id)
+                app.prefsStore.clearProjectKeys(id)
                 val list = app.engine.listProjects()
                 val nextId = list.firstOrNull()?.id
                 if (nextId != null) app.engine.setCurrentProject(nextId)
@@ -119,13 +116,21 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun importListener(): ImportProgressListener = object : ImportProgressListener {
+        private var lastEmitMs = 0L
+
         override fun onStep(message: String, current: UInt, total: UInt) {
-            _state.update {
-                it.copy(
-                    progressMsg = message,
-                    progressCur = current.toInt(),
-                    progressTotal = total.toInt(),
-                )
+            val now = System.currentTimeMillis()
+            val curInt = current.toInt()
+            val totalInt = total.toInt()
+            if (curInt <= 1 || curInt >= totalInt || (now - lastEmitMs) >= 100L) {
+                lastEmitMs = now
+                _state.update {
+                    it.copy(
+                        progressMsg = message,
+                        progressCur = curInt,
+                        progressTotal = totalInt,
+                    )
+                }
             }
         }
     }
@@ -224,14 +229,19 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
             runCatching {
                 val sess = app.engine.beginImportLang(src)
                 val total = uris.size.coerceAtLeast(1)
+                var lastEmitMs = 0L
                 uris.forEachIndexed { idx, uri ->
                     val name = app.safHelper.queryFileName(uri)
-                    _state.update {
-                        it.copy(
-                            progressMsg = "Membaca $name (${idx + 1}/$total)",
-                            progressCur = idx + 1,
-                            progressTotal = total,
-                        )
+                    val now = System.currentTimeMillis()
+                    if (idx == 0 || idx == uris.lastIndex || (now - lastEmitMs) >= 100L) {
+                        lastEmitMs = now
+                        _state.update {
+                            it.copy(
+                                progressMsg = "Membaca $name (${idx + 1}/$total)",
+                                progressCur = idx + 1,
+                                progressTotal = total,
+                            )
+                        }
                     }
                     app.safHelper.openSeekableOrStage(uri).use { staged ->
                         when (staged) {
@@ -240,7 +250,7 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
                                 sess.addFileFd(name, staged.fd)
                             }
                             is StagedInput.TempFile -> {
-                                sess.addFileBytes(name, staged.file.readBytes())
+                                app.safHelper.addTempFileToSession(sess, name, staged.file)
                             }
                         }
                     }
@@ -286,13 +296,9 @@ class ProyekViewModel(application: Application) : AndroidViewModel(application) 
     fun stageBackupForRestore(uri: Uri) {
         _state.update { it.copy(busy = true, progressMsg = "Memeriksa cadangan...", error = null, message = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            val tmp = File(app.cacheDir, "restore-stage-${System.currentTimeMillis()}.zip")
+            val tmp = app.safHelper.createRestoreTempFile()
             runCatching {
-                val input = app.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Tidak dapat membuka file cadangan")
-                input.use { src ->
-                    tmp.outputStream().use { dst -> src.copyTo(dst) }
-                }
+                app.safHelper.copyUriToTempFile(uri, tmp)
                 val preview = app.engine.previewRestore(tmp.absolutePath)
                 if (app.coordinator.isRunning(preview.projectId)) {
                     runCatching { tmp.delete() }

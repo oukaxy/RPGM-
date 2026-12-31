@@ -69,6 +69,14 @@ class PrefsStore(context: Context) {
             .apply()
     }
 
+    fun clearProjectKeys(projectId: String) {
+        prefs.edit()
+            .remove("bkp_at_$projectId")
+            .remove("bkp_done_$projectId")
+            .remove("bkp_snooze_$projectId")
+            .apply()
+    }
+
     fun clearAll() {
         prefs.edit().clear().apply()
     }

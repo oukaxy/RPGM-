@@ -1,14 +1,13 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::RpgtlError;
 use crate::text::is_translatable;
-use crate::vocab::replace_esc;
+use crate::vocab::{may_have_esc, replace_esc};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginAllow {
@@ -30,15 +29,20 @@ pub fn parse_allow(text: &str) -> PluginAllow {
     let mut o = PluginAllow::default();
     for line in text.split('\n') {
         if let Some(cap) = re.captures(line.trim()) {
-            let k = cap[1].to_lowercase();
+            let k = &cap[1];
             let v = cap[2].trim();
-            match k.as_str() {
-                "param" if v.eq_ignore_ascii_case("auto") => o.auto = true,
-                "param" if v.starts_with('!') => o.skip.push(v[1..].trim().to_string()),
-                "param" => o.param.push(v.to_string()),
-                "mz" => o.mz.push(v.to_string()),
-                "mv" => o.mv.push(v.to_string()),
-                _ => {}
+            if k.eq_ignore_ascii_case("param") {
+                if v.eq_ignore_ascii_case("auto") {
+                    o.auto = true;
+                } else if let Some(rest) = v.strip_prefix('!') {
+                    o.skip.push(rest.trim().to_string());
+                } else {
+                    o.param.push(v.to_string());
+                }
+            } else if k.eq_ignore_ascii_case("mz") {
+                o.mz.push(v.to_string());
+            } else if k.eq_ignore_ascii_case("mv") {
+                o.mv.push(v.to_string());
             }
         }
     }
@@ -92,50 +96,78 @@ pub fn parse_plugins_js(text: &str) -> Option<PluginsJs> {
 }
 
 pub fn build_plugins_js(pj: &PluginsJs, arr: &Value) -> String {
-    let items: Vec<String> = arr
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| serde_json::to_string(x).unwrap_or_default())
-                .collect()
-        })
-        .unwrap_or_default();
-    format!("{}[\n{}\n]{}", pj.pre, items.join(",\n"), pj.post)
+    let mut out = String::with_capacity(pj.pre.len() + pj.post.len() + 64);
+    out.push_str(&pj.pre);
+    out.push_str("[\n");
+    if let Some(a) = arr.as_array() {
+        for (i, x) in a.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            if let Ok(s) = serde_json::to_string(x) {
+                out.push_str(&s);
+            }
+        }
+    }
+    out.push_str("\n]");
+    out.push_str(&pj.post);
+    out
 }
 
 pub fn norm_plugins_path(p: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let fixed = p.replace('\\', "/");
+    let fixed = if p.contains('\\') {
+        std::borrow::Cow::Owned(p.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    };
     let re = RE.get_or_init(|| Regex::new(r"(?:^|/)(www/)?js/plugins\.js$").unwrap());
     let prefix = re
         .captures(&fixed)
         .and_then(|c| c.get(1).map(|m| m.as_str()))
         .unwrap_or("");
-    format!("{prefix}js/plugins.js")
+    let mut out = String::with_capacity(prefix.len() + 13);
+    out.push_str(prefix);
+    out.push_str("js/plugins.js");
+    out
 }
 
+#[inline]
 pub fn looks_struct(v: &str) -> bool {
     v.trim_start().starts_with(['[', '{'])
 }
 
-fn param_risky_key(k: &str) -> bool {
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+pub fn param_risky_key(k: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?i)file|folder|path|image|picture|pict\b|movie|video|sound|bgm|bgs|script|formula|condition|eval|regex|symbol|\btag\b|notetag|meta|\burl\b|font|event\s*name|eventname|plugin\s*command").unwrap()
     })
     .is_match(k)
-        && !k.to_lowercase().contains("description")
+        && !contains_ascii_ci(k, "description")
 }
 
 fn param_soft_key(k: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)switch|variable").unwrap()).is_match(k)
+    RE.get_or_init(|| Regex::new(r"(?i)switch|variable").unwrap())
+        .is_match(k)
 }
 
 fn param_label_end(k: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:name|text|label|title|message|msg|word|term|caption|help)s?$").unwrap())
-        .is_match(k)
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:name|text|label|title|message|msg|word|term|caption|help)s?$").unwrap()
+    })
+    .is_match(k)
 }
 
 fn leaf_key(k: &str) -> bool {
@@ -160,44 +192,76 @@ fn id_key(k: &str) -> bool {
         .is_match(k)
 }
 
+#[inline]
+fn is_quoted_json_str(x: &str) -> bool {
+    let t = x.trim();
+    t.len() >= 2 && t.starts_with('"') && t.ends_with('"')
+}
+
+#[inline]
+fn has_backslash_word(v: &str) -> bool {
+    if !v.contains('\\') {
+        return false;
+    }
+    let b = v.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j - (i + 1) >= 2 && (j == b.len() || b[j] != b'[') {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn auto_val(v: &str, src: &str) -> bool {
     static PLUGIN_PH: OnceLock<Regex> = OnceLock::new();
     static RISKY_BODY: OnceLock<Regex> = OnceLock::new();
-    static QUOTED: OnceLock<Regex> = OnceLock::new();
-    static BACKSLASH_WORD: OnceLock<FancyRegex> = OnceLock::new();
     static ASSET_EXT: OnceLock<Regex> = OnceLock::new();
     static PATH_ONLY: OnceLock<Regex> = OnceLock::new();
 
-    if !is_translatable(v, src) {
+    if is_quoted_json_str(v) || has_backslash_word(v) {
         return false;
     }
-    let no_ph = PLUGIN_PH
-        .get_or_init(|| Regex::new(r"\{[A-Za-z_][A-Za-z0-9_]{0,24}\}").unwrap())
-        .replace_all(v, "");
+    let no_ph = if v.contains('{') {
+        PLUGIN_PH
+            .get_or_init(|| Regex::new(r"\{[A-Za-z_][A-Za-z0-9_]{0,24}\}").unwrap())
+            .replace_all(v, "")
+    } else {
+        std::borrow::Cow::Borrowed(v)
+    };
     if RISKY_BODY
         .get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]|//|/\*").unwrap())
         .is_match(&no_ph)
     {
         return false;
     }
-    if QUOTED
-        .get_or_init(|| Regex::new(r#"(?s)^\s*"[\s\S]*"\s*$"#).unwrap())
-        .is_match(v)
-    {
-        return false;
-    }
-    if BACKSLASH_WORD
-        .get_or_init(|| FancyRegex::new(r"\\[A-Za-z]{2,}(?![A-Za-z\[])").unwrap())
-        .is_match(v)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    let stripped = replace_esc(v, "");
+    let stripped = if may_have_esc(v) {
+        std::borrow::Cow::Owned(replace_esc(v, ""))
+    } else {
+        std::borrow::Cow::Borrowed(v)
+    };
     let t = stripped.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if !is_translatable(t, src) {
+        return false;
+    }
     !(ASSET_EXT
         .get_or_init(|| {
-            Regex::new(r"(?i)\.(?:png|jpe?g|gif|webp|ogg|m4a|wav|mp3|webm|mp4|js|json|css|html?)\s*$").unwrap()
+            Regex::new(
+                r"(?i)\.(?:png|jpe?g|gif|webp|ogg|m4a|wav|mp3|webm|mp4|js|json|css|html?)\s*$",
+            )
+            .unwrap()
         })
         .is_match(t)
         || PATH_ONLY
@@ -219,26 +283,56 @@ pub struct DrawLit {
     pub at: usize,
 }
 
+/// Linear scanner replacing the backreference FancyRegex for `drawText` / `drawTextEx`.
 pub fn draw_lits(s: &str) -> Vec<DrawLit> {
-    static RE: OnceLock<FancyRegex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        FancyRegex::new(r#"\bdraw(?:TextEx|Text)\(\s*(`|"|')((?:\\[\s\S]|(?!\1)[^\\])*)\1(?=\s*[,)])"#)
-            .unwrap()
-    });
+    if !s.contains("drawText") {
+        return Vec::new();
+    }
+    static CALL_RE: OnceLock<Regex> = OnceLock::new();
+    let call_re = CALL_RE.get_or_init(|| Regex::new(r"\bdraw(?:TextEx|Text)\(\s*").unwrap());
     let mut out = Vec::new();
-    let mut pos = 0;
-    while let Ok(Some(cap)) = re.captures_from_pos(s, pos) {
-        let full = cap.get(0).unwrap();
-        let q = cap.get(1).unwrap().as_str().chars().next().unwrap();
-        let raw_m = cap.get(2).unwrap();
-        out.push(DrawLit {
-            q,
-            raw: raw_m.as_str().to_string(),
-            at: raw_m.start(),
-        });
-        pos = full.end();
-        if pos >= s.len() {
+    let bytes = s.as_bytes();
+    let mut min_pos = 0usize;
+    for m in call_re.find_iter(s) {
+        if m.start() < min_pos {
+            continue;
+        }
+        let start = m.end();
+        let Some(&qb) = bytes.get(start) else {
             break;
+        };
+        if !matches!(qb, b'`' | b'"' | b'\'') {
+            continue;
+        }
+        let mut i = start + 1;
+        let mut found_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                if i + 1 < bytes.len() {
+                    let ch_len = s[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + ch_len;
+                    continue;
+                }
+                break;
+            }
+            if b == qb {
+                found_end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = found_end else {
+            continue;
+        };
+        let rest = s[end + 1..].trim_start();
+        if rest.starts_with(',') || rest.starts_with(')') {
+            out.push(DrawLit {
+                q: qb as char,
+                raw: s[start + 1..end].to_string(),
+                at: start + 1,
+            });
+            min_pos = end + 1;
         }
     }
     out
@@ -248,38 +342,46 @@ pub fn decode_js_lit(raw: &str) -> Option<String> {
     if raw.contains("${") {
         return None;
     }
-    static ESC_GOOD: OnceLock<Regex> = OnceLock::new();
-    let stripped = ESC_GOOD
-        .get_or_init(|| Regex::new(r#"\\[\\`"']"#).unwrap())
-        .replace_all(raw, "");
-    if stripped.contains('\\') {
-        return None;
+    if !raw.contains('\\') {
+        return Some(raw.to_string());
     }
-    Some(
-        ESC_GOOD
-            .get()
-            .unwrap()
-            .replace_all(raw, |caps: &regex::Captures| caps[0][1..].to_string())
-            .into_owned(),
-    )
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(esc @ ('\\' | '`' | '"' | '\'')) => out.push(esc),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 pub fn encode_js_lit(t: &str, q: char) -> String {
-    let mut o = t.replace('\\', "\\\\");
-    if q == '`' {
-        o = o.replace('`', "\\`").replace("${", "\\${");
-    } else {
-        o = o.replace(q, &format!("\\{q}"));
+    let mut out = String::with_capacity(t.len() + 4);
+    let bytes = t.as_bytes();
+    for (idx, ch) in t.char_indices() {
+        if ch == '\\' {
+            out.push_str("\\\\");
+        } else if q == '`' && ch == '`' {
+            out.push_str("\\`");
+        } else if q == '`' && ch == '$' && bytes.get(idx + 1) == Some(&b'{') {
+            out.push_str("\\${");
+        } else if ch == q {
+            out.push('\\');
+            out.push(q);
+        } else {
+            out.push(ch);
+        }
     }
-    o
+    out
 }
 
 fn quoted_inner(x: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    if !RE
-        .get_or_init(|| Regex::new(r#"(?s)^\s*"[\s\S]*"\s*$"#).unwrap())
-        .is_match(x)
-    {
+    if !is_quoted_json_str(x) {
         return None;
     }
     serde_json::from_str::<Value>(x)
@@ -306,82 +408,110 @@ pub fn nested_leaves(
     };
     let mut out = Vec::new();
 
+    struct KeyFlags {
+        is_script: bool,
+        leaf_ok: bool,
+        ctx_ok: bool,
+    }
+
+    fn key_flags(key: Option<&str>, ctx: bool) -> KeyFlags {
+        static SCRIPT_END: OnceLock<Regex> = OnceLock::new();
+        match key {
+            Some(k) => {
+                let risky = param_risky_key(k);
+                KeyFlags {
+                    is_script: SCRIPT_END.get_or_init(|| Regex::new(r"(?i)script$").unwrap()).is_match(k),
+                    leaf_ok: !risky && leaf_key(k),
+                    ctx_ok: ctx && !risky && !id_key(k),
+                }
+            }
+            None => KeyFlags {
+                is_script: false,
+                leaf_ok: false,
+                ctx_ok: ctx,
+            },
+        }
+    }
+
     fn walk(
         x: &Value,
-        path: Vec<Value>,
+        path: &mut Vec<Value>,
         key: Option<&str>,
         ctx: bool,
+        flags: &KeyFlags,
         src: &str,
         depth: usize,
         out: &mut Vec<NestedLeaf>,
     ) {
-        static SCRIPT_END: OnceLock<Regex> = OnceLock::new();
-        static DRAW_CALL: OnceLock<Regex> = OnceLock::new();
         static RISKY: OnceLock<Regex> = OnceLock::new();
         match x {
             Value::String(s) => {
                 if looks_struct(s) {
                     if depth < 4 {
-                        out.extend(nested_leaves(s, &path, src, depth + 1, key));
+                        out.extend(nested_leaves(s, path, src, depth + 1, key));
                     }
                     return;
                 }
-                if let Some(k) = key {
-                    if SCRIPT_END
-                        .get_or_init(|| Regex::new(r"(?i)script$").unwrap())
-                        .is_match(k)
-                        && DRAW_CALL
-                            .get_or_init(|| Regex::new(r"\bdraw(?:TextEx|Text)\(").unwrap())
-                            .is_match(s)
-                    {
-                        for (n, lit) in draw_lits(s).into_iter().enumerate() {
-                            if let Some(t) = decode_js_lit(&lit.raw) {
-                                let cleaned = replace_esc(&t, "");
-                                if is_translatable(&t, src)
-                                    && !RISKY
-                                        .get_or_init(|| Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]|//|/\*").unwrap())
-                                        .is_match(&cleaned)
-                                {
-                                    let mut p = path.clone();
-                                    p.push(json!("#d"));
-                                    p.push(json!(n));
-                                    out.push(NestedLeaf {
-                                        path: p,
-                                        text: t,
-                                        quoted: false,
-                                    });
-                                }
+                if flags.is_script && s.contains("drawText") {
+                    for (n, lit) in draw_lits(s).into_iter().enumerate() {
+                        if let Some(t) = decode_js_lit(&lit.raw) {
+                            let cleaned = if may_have_esc(&t) {
+                                std::borrow::Cow::Owned(replace_esc(&t, ""))
+                            } else {
+                                std::borrow::Cow::Borrowed(t.as_str())
+                            };
+                            if is_translatable(cleaned.trim(), src)
+                                && !RISKY
+                                    .get_or_init(|| {
+                                        Regex::new(r"[=$@{}]|[A-Za-z0-9_]_[A-Za-z0-9_]|//|/\*")
+                                            .unwrap()
+                                    })
+                                    .is_match(cleaned.as_ref())
+                            {
+                                let mut p = path.clone();
+                                p.push(json!("#d"));
+                                p.push(json!(n));
+                                out.push(NestedLeaf {
+                                    path: p,
+                                    text: t,
+                                    quoted: false,
+                                });
                             }
                         }
-                        return;
                     }
+                    return;
+                }
+                if !(flags.leaf_ok || flags.ctx_ok) {
+                    return;
                 }
                 let q = quoted_inner(s);
                 let val = q.as_deref().unwrap_or(s.as_str());
-                let is_leaf_ok = key.is_some_and(|k| !param_risky_key(k) && leaf_key(k) && auto_val(val, src));
-                let is_ctx_ok = ctx
-                    && key.map_or(true, |k| !param_risky_key(k) && !id_key(k))
-                    && auto_val(val, src);
-                if is_leaf_ok || is_ctx_ok {
+                if auto_val(val, src) {
                     out.push(NestedLeaf {
-                        path,
-                        text: if q.is_some() { val.to_string() } else { s.clone() },
+                        path: path.clone(),
+                        text: if q.is_some() {
+                            val.to_string()
+                        } else {
+                            s.clone()
+                        },
                         quoted: q.is_some(),
                     });
                 }
             }
             Value::Array(arr) => {
                 for (i, y) in arr.iter().enumerate() {
-                    let mut p = path.clone();
-                    p.push(json!(i));
-                    walk(y, p, key, ctx, src, depth, out);
+                    path.push(json!(i));
+                    walk(y, path, key, ctx, flags, src, depth, out);
+                    path.pop();
                 }
             }
             Value::Object(map) => {
                 for (k, y) in map {
-                    let mut p = path.clone();
-                    p.push(json!(k));
-                    walk(y, p, Some(k.as_str()), ctx || label_ctx(k), src, depth, out);
+                    let next_ctx = ctx || label_ctx(k);
+                    let next_flags = key_flags(Some(k.as_str()), next_ctx);
+                    path.push(json!(k));
+                    walk(y, path, Some(k.as_str()), next_ctx, &next_flags, src, depth, out);
+                    path.pop();
                 }
             }
             _ => {}
@@ -391,12 +521,14 @@ pub fn nested_leaves(
     let mut start_path = base_path.to_vec();
     start_path.push(json!("@json"));
     let init_ctx = pkey.is_some_and(|k| label_ctx(k) && !param_risky_key(k));
-    walk(&node, start_path, pkey, init_ctx, src, depth, &mut out);
+    let init_flags = key_flags(pkey, init_ctx);
+    walk(&node, &mut start_path, pkey, init_ctx, &init_flags, src, depth, &mut out);
     out
 }
 
-fn nz(x: &str) -> String {
-    x.split_whitespace().collect::<Vec<_>>().join(" ")
+#[inline]
+fn nz_eq(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
 }
 
 fn get_mut_at<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
@@ -412,7 +544,9 @@ fn get_mut_at<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> 
     Some(cur)
 }
 
-pub fn set_deep(
+/// Apply one mutation directly inside an already-parsed JSON `Value` (used to batch
+/// multiple `@json` leaves under the same outer plugin parameter with a single parse/serialize).
+pub fn set_deep_value(
     root: &mut Value,
     path: &[Value],
     text: &str,
@@ -434,11 +568,12 @@ pub fn set_deep(
         Some(idx) => &pa[..idx],
         None => pa,
     };
-    if head.is_empty() {
-        return Err(RpgtlError::InvalidInput("path tidak cocok dengan file asli".to_string()));
-    }
-    let slot = get_mut_at(root, head)
-        .ok_or_else(|| RpgtlError::InvalidInput("path tidak cocok dengan file asli".to_string()))?;
+    let slot = if head.is_empty() {
+        root
+    } else {
+        get_mut_at(root, head)
+            .ok_or_else(|| RpgtlError::InvalidInput("path tidak cocok dengan file asli".to_string()))?
+    };
     let cur_str = slot
         .as_str()
         .ok_or_else(|| RpgtlError::InvalidInput("path tidak cocok dengan file asli".to_string()))?;
@@ -451,7 +586,7 @@ pub fn set_deep(
                 .ok_or_else(|| RpgtlError::InvalidInput("literal teks di skrip tidak ditemukan".to_string()))?;
             let cur = decode_js_lit(&lit.raw)
                 .ok_or_else(|| RpgtlError::InvalidInput("literal teks di skrip tidak ditemukan".to_string()))?;
-            if nz(&cur) != nz(orig) {
+            if !nz_eq(&cur, orig) {
                 return Err(RpgtlError::InvalidInput(
                     "teks asli di posisi ini berbeda (posisi bergeser)".to_string(),
                 ));
@@ -471,7 +606,7 @@ pub fn set_deep(
         } else {
             cur_str.to_string()
         };
-        if nz(&cur) != nz(orig) {
+        if !nz_eq(&cur, orig) {
             return Err(RpgtlError::InvalidInput(
                 "teks asli di posisi ini berbeda (posisi bergeser)".to_string(),
             ));
@@ -484,21 +619,40 @@ pub fn set_deep(
         return Ok(());
     };
 
-    let inner: Value = serde_json::from_str(cur_str)
+    let mut inner: Value = serde_json::from_str(cur_str)
         .map_err(|_| RpgtlError::InvalidInput("JSON bersarang di file asli tidak valid".to_string()))?;
-    let mut wrapped = Value::Array(vec![inner]);
-    let mut sub_path = vec![json!(0)];
-    sub_path.extend_from_slice(&pa[j_idx + 1..]);
+    let mut sub_path = pa[j_idx + 1..].to_vec();
     if let Some(nth) = dn {
         sub_path.push(json!("#d"));
         sub_path.push(json!(nth));
     }
-    set_deep(&mut wrapped, &sub_path, text, orig, quoted)?;
-    *slot = Value::String(serde_json::to_string(&wrapped[0])?);
+    set_deep_value(&mut inner, &sub_path, text, orig, quoted)?;
+    *slot = Value::String(serde_json::to_string(&inner)?);
     Ok(())
 }
 
-pub fn allow_sets(a: Option<&PluginAllow>) -> (HashSet<String>, HashSet<String>, HashSet<String>, bool, HashSet<String>) {
+pub fn set_deep(
+    root: &mut Value,
+    path: &[Value],
+    text: &str,
+    orig: &str,
+    quoted: bool,
+) -> Result<(), RpgtlError> {
+    if !path.iter().any(|v| v == &json!("@json")) && path.is_empty() {
+        return Err(RpgtlError::InvalidInput("path tidak cocok dengan file asli".to_string()));
+    }
+    set_deep_value(root, path, text, orig, quoted)
+}
+
+pub fn allow_sets(
+    a: Option<&PluginAllow>,
+) -> (
+    HashSet<String>,
+    HashSet<String>,
+    HashSet<String>,
+    bool,
+    HashSet<String>,
+) {
     match a {
         Some(al) => (
             al.mz.iter().cloned().collect(),
@@ -507,6 +661,12 @@ pub fn allow_sets(a: Option<&PluginAllow>) -> (HashSet<String>, HashSet<String>,
             al.auto,
             al.skip.iter().cloned().collect(),
         ),
-        None => (HashSet::new(), HashSet::new(), HashSet::new(), false, HashSet::new()),
+        None => (
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            false,
+            HashSet::new(),
+        ),
     }
 }

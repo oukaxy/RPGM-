@@ -30,8 +30,8 @@ use crate::llm::{test_connection as llm_test_connection, LlmClient};
 use crate::patch::{build_patch, export_patch_zip as patch_export_zip, export_rgss3a_patch, PatchBuildResult, PatchEntry, PatchFile, PatchWrapOpts};
 use crate::plugins::is_ww_plugin;
 use crate::storage::{
-    EntryFilter, ImportSession, NeighborDirection, ProjectMeta, ReviewIssueFilter, SearchMode,
-    Storage,
+    EntryFilter, EntryPage, ImportSession, NeighborDirection, ProjectMeta, ReviewIssueFilter,
+    SearchMode, Storage,
 };
 use crate::translate::{
     estimate_cost as calc_estimate_cost, mark_retranslate, retranslate_entry as run_retranslate_entry,
@@ -319,17 +319,7 @@ pub struct FfiProjectDetail {
     pub updated_at: i64,
 }
 
-fn meta_to_detail(storage: &Storage, m: ProjectMeta) -> FfiProjectDetail {
-    let counts = storage
-        .category_stats(&m.id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(category, active, done)| FfiCategoryStat {
-            category,
-            active: active as u64,
-            done: done as u64,
-        })
-        .collect();
+fn meta_to_detail_with_counts(m: ProjectMeta, counts: Vec<FfiCategoryStat>) -> FfiProjectDetail {
     let gaps = m
         .gaps
         .into_iter()
@@ -383,6 +373,34 @@ fn meta_to_detail(storage: &Storage, m: ProjectMeta) -> FfiProjectDetail {
     }
 }
 
+fn meta_to_detail(storage: &Storage, m: ProjectMeta) -> FfiProjectDetail {
+    let counts = storage
+        .category_stats(&m.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(category, active, done)| FfiCategoryStat {
+            category,
+            active: active as u64,
+            done: done as u64,
+        })
+        .collect();
+    meta_to_detail_with_counts(m, counts)
+}
+
+fn meta_to_detail_fresh(m: ProjectMeta) -> FfiProjectDetail {
+    let mut counts: Vec<FfiCategoryStat> = m
+        .counts
+        .iter()
+        .map(|(category, &active)| FfiCategoryStat {
+            category: category.clone(),
+            active: active as u64,
+            done: 0,
+        })
+        .collect();
+    counts.sort_by(|a, b| a.category.cmp(&b.category));
+    meta_to_detail_with_counts(m, counts)
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiEntryFilter {
     pub status: Option<String>,
@@ -428,6 +446,12 @@ pub struct FfiEntryPage {
     pub total: u64,
     pub page: u32,
     pub page_size: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiEntryPageWithPreview {
+    pub page: FfiEntryPage,
+    pub preview: FfiFilterActionPreview,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -680,6 +704,33 @@ fn wrap_measurer(m: Option<Box<dyn TextMeasurer>>) -> Option<MeasurerAdapter> {
     m.map(MeasurerAdapter)
 }
 
+fn entry_page_to_ffi(p: EntryPage) -> FfiEntryPage {
+    FfiEntryPage {
+        items: p
+            .items
+            .into_iter()
+            .map(|e| FfiEntrySummary {
+                id: e.id,
+                file: e.file,
+                category: e.category,
+                status: e.status,
+                original: e.original,
+                translation: e.translation,
+                speaker: e.speaker,
+                error: e.error,
+                reviewed: e.reviewed,
+                check_later: e.check_later,
+                code_diff: e.code_diff,
+                long_line: e.long_line,
+                cut_risk: e.cut_risk,
+            })
+            .collect(),
+        total: p.total,
+        page: p.page,
+        page_size: p.page_size,
+    }
+}
+
 #[cfg(unix)]
 fn file_from_raw_fd(fd: i32) -> Result<File, RpgtlError> {
     use std::os::unix::io::FromRawFd;
@@ -711,22 +762,23 @@ fn build_project_patch<'a>(
         .entries_for_project(project_id)?
         .into_iter()
         .map(|e| {
-            let path = e.path();
-            let kind = e.kind();
-            let meta_val = e.meta();
+            let pp = e.parsed_payload();
             PatchEntry {
                 file: e.file,
-                path,
-                kind,
+                path: pp.path,
+                kind: pp.kind,
                 category: e.category,
                 original: e.original,
                 translation: e.translation,
                 status: e.status,
-                meta: meta_val,
+                meta: pp.meta,
             }
         })
         .collect();
 
+    let cached_m = measurer.map(text::CachedTextMeasurer::new);
+    let eff_measurer: Option<&dyn text::TextMeasurer> =
+        cached_m.as_ref().map(|x| x as &dyn text::TextMeasurer);
     let plug_list = &meta.msg_plugins;
     let has_plug = !plug_list.is_empty();
     let tag_ok = has_plug && pcfg.msg_wrap != "off" && plug_list.iter().any(|n| is_ww_plugin(n));
@@ -740,7 +792,7 @@ fn build_project_patch<'a>(
                 px: false,
                 font: pcfg.wrap_font.clone(),
                 font_size: pcfg.wrap_font_size,
-                measurer,
+                measurer: eff_measurer,
             })
         } else {
             None
@@ -754,7 +806,7 @@ fn build_project_patch<'a>(
             px: true,
             font: pcfg.wrap_font.clone(),
             font_size: pcfg.wrap_font_size,
-            measurer,
+            measurer: eff_measurer,
         })
     } else if !pcfg.wrap_px && pcfg.wrap_width > 0 {
         Some(PatchWrapOpts {
@@ -765,7 +817,7 @@ fn build_project_patch<'a>(
             px: false,
             font: pcfg.wrap_font.clone(),
             font_size: pcfg.wrap_font_size,
-            measurer,
+            measurer: eff_measurer,
         })
     } else {
         None
@@ -805,7 +857,6 @@ fn build_project_patch<'a>(
 
 #[derive(uniffi::Object)]
 pub struct ImportSessionHandle {
-    storage: Storage,
     session: Mutex<Option<ImportSession>>,
 }
 
@@ -838,7 +889,7 @@ impl ImportSessionHandle {
         let count = sess.files_count() as u32;
         listener.on_step("Menyimpan metadata proyek...".to_string(), count, count);
         let meta = sess.finish()?;
-        Ok(meta_to_detail(&self.storage, meta))
+        Ok(meta_to_detail_fresh(meta))
     }
 }
 
@@ -948,7 +999,6 @@ impl RpgtlEngine {
     pub fn begin_import(&self, src: String, allow_text: String) -> Result<Arc<ImportSessionHandle>, RpgtlError> {
         let sess = self.storage.begin_import(&src, &allow_text);
         Ok(Arc::new(ImportSessionHandle {
-            storage: self.storage.clone(),
             session: Mutex::new(Some(sess)),
         }))
     }
@@ -956,7 +1006,6 @@ impl RpgtlEngine {
     pub fn begin_import_lang(&self, src: String) -> Result<Arc<ImportSessionHandle>, RpgtlError> {
         let sess = self.storage.begin_import_lang(&src);
         Ok(Arc::new(ImportSessionHandle {
-            storage: self.storage.clone(),
             session: Mutex::new(Some(sess)),
         }))
     }
@@ -1180,32 +1229,36 @@ impl RpgtlEngine {
     ) -> Result<FfiEntryPage, RpgtlError> {
         let core_filter = filter.into_core(&project_id);
         let m_adapter = wrap_measurer(measurer);
-        let p = self
-            .storage
-            .query_entries_page(&core_filter, page, m_adapter.as_ref().map(|x| x as &dyn text::TextMeasurer))?;
-        Ok(FfiEntryPage {
-            items: p
-                .items
-                .into_iter()
-                .map(|e| FfiEntrySummary {
-                    id: e.id,
-                    file: e.file,
-                    category: e.category,
-                    status: e.status,
-                    original: e.original,
-                    translation: e.translation,
-                    speaker: e.speaker,
-                    error: e.error,
-                    reviewed: e.reviewed,
-                    check_later: e.check_later,
-                    code_diff: e.code_diff,
-                    long_line: e.long_line,
-                    cut_risk: e.cut_risk,
-                })
-                .collect(),
-            total: p.total,
-            page: p.page,
-            page_size: p.page_size,
+        let p = self.storage.query_entries_page(
+            &core_filter,
+            page,
+            m_adapter.as_ref().map(|x| x as &dyn text::TextMeasurer),
+        )?;
+        Ok(entry_page_to_ffi(p))
+    }
+
+    pub fn query_entries_with_preview(
+        &self,
+        project_id: String,
+        filter: FfiEntryFilter,
+        page: u32,
+        measurer: Option<Box<dyn TextMeasurer>>,
+    ) -> Result<FfiEntryPageWithPreview, RpgtlError> {
+        let core_filter = filter.into_core(&project_id);
+        let m_adapter = wrap_measurer(measurer);
+        let (p, prev) = self.storage.query_entries_with_preview(
+            &core_filter,
+            page,
+            m_adapter.as_ref().map(|x| x as &dyn text::TextMeasurer),
+        )?;
+        Ok(FfiEntryPageWithPreview {
+            page: entry_page_to_ffi(p),
+            preview: FfiFilterActionPreview {
+                total: prev.total,
+                edited_count: prev.edited_count,
+                est_tokens_in: prev.est_tokens_in,
+                est_tokens_out: prev.est_tokens_out,
+            },
         })
     }
 
@@ -1490,7 +1543,7 @@ impl RpgtlEngine {
         let count = sess.files_count() as u32;
         listener.on_step("Menyimpan metadata proyek...".to_string(), count, count.max(1));
         let meta = sess.finish()?;
-        Ok(meta_to_detail(&self.storage, meta))
+        Ok(meta_to_detail_fresh(meta))
     }
 
     fn import_rgss3a_file_impl(
@@ -1506,7 +1559,7 @@ impl RpgtlEngine {
         let count = sess.files_count() as u32;
         listener.on_step("Menyimpan metadata proyek...".to_string(), count, count.max(1));
         let meta = sess.finish()?;
-        Ok(meta_to_detail(&self.storage, meta))
+        Ok(meta_to_detail_fresh(meta))
     }
 
     fn export_rgss3a_impl(
@@ -1536,8 +1589,9 @@ impl RpgtlEngine {
                 report: res.report,
             });
         }
-        let mut out_file = File::create(out_rgss3a_path)?;
-        let rep = export_rgss3a_patch(&mut orig_file, &mut out_file, &res)?;
+        let out_file = File::create(out_rgss3a_path)?;
+        let mut out_writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        let rep = export_rgss3a_patch(&mut orig_file, &mut out_writer, &res)?;
         Ok(FfiRgssExportResult {
             ok: true,
             empty: false,

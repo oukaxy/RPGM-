@@ -30,8 +30,10 @@ import java.util.Locale
 val CompactButtonPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
 
 private val ID_LOCALE = Locale("id", "ID")
+private val INT_FORMATTER: ThreadLocal<NumberFormat> =
+    ThreadLocal.withInitial { NumberFormat.getIntegerInstance(ID_LOCALE) }
 
-fun formatCount(n: Long): String = NumberFormat.getIntegerInstance(ID_LOCALE).format(n)
+fun formatCount(n: Long): String = INT_FORMATTER.get()!!.format(n)
 
 fun formatCount(n: ULong): String = formatCount(n.toLong())
 

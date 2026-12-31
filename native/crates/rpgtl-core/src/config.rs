@@ -122,6 +122,23 @@ pub fn eff_cfg(msg_plugins: &[String], project_cfg: &ProjectConfig) -> ProjectCo
     cfg
 }
 
+/// Borrow `project_cfg` directly when no message plugins override wrapping, avoiding full clones.
+pub fn eff_cfg_cow<'a>(
+    msg_plugins: &[String],
+    project_cfg: &'a ProjectConfig,
+) -> std::borrow::Cow<'a, ProjectConfig> {
+    if msg_plugins.is_empty() {
+        std::borrow::Cow::Borrowed(project_cfg)
+    } else {
+        let mut cfg = project_cfg.clone();
+        cfg.wrap_width = 0;
+        cfg.wrap_face = 0;
+        cfg.wrap_box = 0.0;
+        cfg.wrap_box_face = 0.0;
+        std::borrow::Cow::Owned(cfg)
+    }
+}
+
 pub mod ui_msg {
     pub const CODE_ADDED: &str = "Model menulis kode game sendiri yang tidak ada di sumber";
     pub const CODE_WORD: &str = "Kata kunci kode hilang atau ikut diterjemahkan";

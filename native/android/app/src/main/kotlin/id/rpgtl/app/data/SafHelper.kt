@@ -72,10 +72,64 @@ class SafHelper(
 ) {
     private val resolver = context.contentResolver
 
+    private fun ensureCacheRoot(): File = cacheRoot.apply { mkdirs() }
+
     fun createExportTempFile(fileName: String): File {
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
+        val safeName = fileName.replace(INVALID_FILE_CHARS_RE, "_")
         return File(dir, safeName)
+    }
+
+    fun createRestoreTempFile(): File =
+        File(ensureCacheRoot(), "restore-stage-${System.currentTimeMillis()}-${UUID.randomUUID()}.zip")
+
+    fun copyUriToTempFile(uri: Uri, dst: File) {
+        try {
+            val input = resolver.openInputStream(uri)
+                ?: throw IOException("Tidak dapat membuka file cadangan")
+            input.use { src ->
+                dst.outputStream().use { out ->
+                    src.copyTo(out, bufferSize = IO_BUFFER_BYTES)
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { if (dst.exists()) dst.delete() }
+            throw t
+        }
+    }
+
+    fun cleanStaleTempFiles() {
+        runCatching {
+            File(context.cacheDir, "exports").listFiles()?.forEach { f ->
+                runCatching { f.delete() }
+            }
+        }
+        runCatching {
+            cacheRoot.listFiles()?.forEach { f ->
+                runCatching { f.delete() }
+            }
+        }
+        runCatching {
+            context.cacheDir.listFiles { f ->
+                f.isFile && f.name.startsWith("restore-stage-") && f.name.endsWith(".zip")
+            }?.forEach { f ->
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    fun addTempFileToSession(session: ImportSessionHandle, name: String, file: File) {
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        var transferred = false
+        try {
+            val rawFd = pfd.detachFd()
+            transferred = true
+            session.addFileFd(name, rawFd)
+        } finally {
+            if (!transferred) {
+                runCatching { pfd.close() }
+            }
+        }
     }
 
     fun openSeekableOrStage(uri: Uri): StagedInput {
@@ -98,11 +152,11 @@ class SafHelper(
                     pfd.detachFd()
                 },
                 stageToTemp = {
-                    val tmp = File(cacheRoot, "saf-in-${UUID.randomUUID()}.tmp")
+                    val tmp = File(ensureCacheRoot(), "saf-in-${UUID.randomUUID()}.tmp")
                     try {
                         FileInputStream(pfd.fileDescriptor).use { input ->
                             tmp.outputStream().use { output ->
-                                input.copyTo(output, bufferSize = 64 * 1024)
+                                input.copyTo(output, bufferSize = IO_BUFFER_BYTES)
                             }
                         }
                         tmp
@@ -125,7 +179,7 @@ class SafHelper(
                 ?: throw IOException("Tidak dapat menulis ke lokasi tujuan")
             out.use { output ->
                 src.inputStream().use { input ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
+                    input.copyTo(output, bufferSize = IO_BUFFER_BYTES)
                 }
             }
         } finally {
@@ -147,8 +201,13 @@ class SafHelper(
         collectDataFiles(treeUri, rootDocId, initialPrefix, targets)
 
         val total = targets.size.coerceAtLeast(1)
+        var lastEmitMs = 0L
         targets.forEachIndexed { idx, (relPath, docUri) ->
-            onProgress("Membaca $relPath", idx + 1, total)
+            val now = System.currentTimeMillis()
+            if (idx == 0 || idx == targets.lastIndex || (now - lastEmitMs) >= PROGRESS_THROTTLE_MS) {
+                lastEmitMs = now
+                onProgress("Membaca $relPath", idx + 1, total)
+            }
             openSeekableOrStage(docUri).use { staged ->
                 when (staged) {
                     is StagedInput.Fd -> {
@@ -156,8 +215,7 @@ class SafHelper(
                         session.addFileFd(relPath, staged.fd)
                     }
                     is StagedInput.TempFile -> {
-                        val bytes = staged.file.readBytes()
-                        session.addFileBytes(relPath, bytes)
+                        addTempFileToSession(session, relPath, staged.file)
                     }
                 }
             }
@@ -229,5 +287,8 @@ class SafHelper(
 
     companion object {
         private val ALLOWED_DIRS = setOf("www", "data", "js")
+        private val INVALID_FILE_CHARS_RE = Regex("""[\\/:*?"<>|]""")
+        private const val IO_BUFFER_BYTES = 64 * 1024
+        private const val PROGRESS_THROTTLE_MS = 100L
     }
 }

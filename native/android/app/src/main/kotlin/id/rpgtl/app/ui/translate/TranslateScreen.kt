@@ -25,7 +25,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,9 +32,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.service.JobUiState
+import id.rpgtl.app.service.TranslationCoordinator
 import id.rpgtl.app.ui.common.CompactButtonPadding
 import id.rpgtl.app.ui.common.NoticeBanner
 import id.rpgtl.app.ui.common.SectionCard
@@ -51,17 +52,17 @@ fun TranslateScreen(
     onRequestNotifPermission: () -> Unit = {},
     vm: TranslateViewModel = viewModel(),
 ) {
-    val state by vm.state.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as RpgtlApp
-    val jobState by app.coordinator.state.collectAsState()
-    val activePid by app.activeProjectIdFlow.collectAsState()
+    val isRunning by app.coordinator.isRunningFlow.collectAsStateWithLifecycle()
+    val terminalEvent by app.coordinator.terminalEventFlow.collectAsStateWithLifecycle()
+    val activePid by app.activeProjectIdFlow.collectAsStateWithLifecycle()
 
-    LaunchedEffect(activePid, jobState is JobUiState.Finished, jobState is JobUiState.QuotaPaused) {
+    LaunchedEffect(activePid, terminalEvent) {
         vm.refresh()
     }
 
-    val isRunning = jobState is JobUiState.Running || jobState is JobUiState.Pausing
     val proj = state.project
 
     if (proj == null) {
@@ -130,7 +131,7 @@ fun TranslateScreen(
                 }
             }
 
-            LiveJobStatusCard(jobState)
+            LiveJobStatusCard(app.coordinator)
 
             // Target language card
             SectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -281,7 +282,7 @@ fun TranslateScreen(
                     }
                     OutlinedButton(
                         onClick = { vm.pauseTranslation(context) },
-                        enabled = jobState is JobUiState.Running,
+                        enabled = isRunning,
                         shape = ControlShape,
                         contentPadding = CompactButtonPadding,
                         modifier = Modifier.weight(1f).heightIn(min = 46.dp),
@@ -295,7 +296,8 @@ fun TranslateScreen(
 }
 
 @Composable
-private fun LiveJobStatusCard(jobState: JobUiState) {
+private fun LiveJobStatusCard(coordinator: TranslationCoordinator) {
+    val jobState by coordinator.state.collectAsStateWithLifecycle()
     when (jobState) {
         JobUiState.Idle -> {}
         is JobUiState.Running -> {

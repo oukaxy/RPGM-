@@ -14,20 +14,53 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import id.rpgtl.app.MainActivity
 import id.rpgtl.app.RpgtlApp
-import kotlinx.coroutines.runBlocking
+import id.rpgtl.app.ui.common.formatDurationId
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class TranslationService : Service() {
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var notifManager: NotificationManagerCompat
+    private lateinit var openPendingIntent: PendingIntent
+    private lateinit var pausePendingIntent: PendingIntent
+    private lateinit var openAlertPendingIntent: PendingIntent
 
     private val app: RpgtlApp
         get() = application as RpgtlApp
 
     override fun onCreate() {
         super.onCreate()
+        app.ensureNotificationChannels()
         notifManager = NotificationManagerCompat.from(this)
+        openPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        pausePendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, TranslationService::class.java).apply { action = ACTION_PAUSE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        openAlertPendingIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
@@ -36,6 +69,10 @@ class TranslationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!app.isReadyFlow.value) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_PAUSE -> {
                 app.coordinator.pause()
@@ -70,24 +107,32 @@ class TranslationService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 dataSync quota reached: pause gracefully, wait briefly for SQLite flush, and exit cleanly.
-        val flushed = runBlocking {
-            withTimeoutOrNull(TIMEOUT_FLUSH_MS) {
+        if (!app.isReadyFlow.value) {
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return
+        }
+        // Android 15 dataSync quota reached: flush asynchronously without blocking the main thread.
+        serviceScope.launch {
+            val flushed = withTimeoutOrNull(TIMEOUT_FLUSH_MS) {
                 app.coordinator.handleAndroid15Timeout()
                 true
             }
-        }
-        if (flushed == null) {
-            runCatching {
-                postAlertNotification(
-                    "Terjemahan dijeda (kuota Android)",
-                    "Batas waktu latar belakang Android 15 tercapai. Buka aplikasi untuk melanjutkan progres tersimpan.",
-                )
+            if (flushed == null) {
+                runCatching {
+                    postAlertNotification(
+                        "Terjemahan dijeda (kuota Android)",
+                        "Batas waktu latar belakang Android 15 tercapai. Buka aplikasi untuk melanjutkan progres tersimpan.",
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
-        releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -98,6 +143,7 @@ class TranslationService : Service() {
     override fun onDestroy() {
         app.unbindServiceWakeLock()
         releaseWakeLock()
+        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -177,22 +223,8 @@ class TranslationService : Service() {
         phase: String,
         etaSec: Long?,
     ): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val pauseIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, TranslationService::class.java).apply { action = ACTION_PAUSE },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
         val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
-        val etaText = etaSec?.let { " · ETA ${formatDuration(it)}" } ?: ""
+        val etaText = etaSec?.let { " · ETA ${formatDurationId(it)}" } ?: ""
         val content = if (total > 0L) {
             "$done / $total ($pct%)$etaText"
         } else {
@@ -205,42 +237,21 @@ class TranslationService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, pct, total <= 0L)
-            .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Jeda", pauseIntent)
+            .setContentIntent(openPendingIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Jeda", pausePendingIntent)
             .build()
     }
 
     private fun postAlertNotification(title: String, text: String) {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            2,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
         val notif = NotificationCompat.Builder(this, RpgtlApp.CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .setContentIntent(openIntent)
+            .setContentIntent(openAlertPendingIntent)
             .build()
         notifManager.notify(NOTIF_ID_ALERT, notif)
-    }
-
-    private fun formatDuration(sec: Long): String {
-        val m = sec / 60L
-        val s = sec % 60L
-        return if (m >= 60L) {
-            val h = m / 60L
-            "${h}j ${m % 60L}m"
-        } else if (m > 0L) {
-            "${m}m ${s}d"
-        } else {
-            "${s}d"
-        }
     }
 
     companion object {

@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import id.rpgtl.app.RpgtlApp
 import id.rpgtl.app.userMessage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,14 +31,19 @@ data class PengaturanUiState(
     val error: String? = null,
 )
 
+private data class LoadedSettings(
+    val globalCfg: FfiGlobalConfig,
+    val activeProject: FfiProjectDetail?,
+    val projectCfg: FfiProjectConfig?,
+    val storageStats: FfiStorageStats,
+    val rememberKey: Boolean,
+)
+
 class PengaturanViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as RpgtlApp
     private val _state = MutableStateFlow(PengaturanUiState())
     val state: StateFlow<PengaturanUiState> = _state.asStateFlow()
-
-    init {
-        refresh()
-    }
+    private var keyPersistJob: Job? = null
 
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -46,16 +53,17 @@ class PengaturanViewModel(application: Application) : AndroidViewModel(applicati
                 val proj = pid?.let { runCatching { app.engine.getProject(it) }.getOrNull() }
                 val pcfg = proj?.let { runCatching { app.engine.loadProjectConfig(it.id) }.getOrNull() }
                 val stats = app.engine.storageStats()
-                arrayOf(g, proj, pcfg, stats)
-            }.onSuccess { arr ->
+                val remember = app.prefsStore.rememberKey
+                LoadedSettings(g, proj, pcfg, stats, remember)
+            }.onSuccess { loaded ->
                 _state.update {
                     it.copy(
-                        globalCfg = arr[0] as FfiGlobalConfig,
-                        activeProject = arr[1] as FfiProjectDetail?,
-                        projectCfg = arr[2] as FfiProjectConfig?,
-                        storageStats = arr[3] as FfiStorageStats,
+                        globalCfg = loaded.globalCfg,
+                        activeProject = loaded.activeProject,
+                        projectCfg = loaded.projectCfg,
+                        storageStats = loaded.storageStats,
                         apiKey = app.apiKeyFlow.value,
-                        rememberKey = app.prefsStore.rememberKey,
+                        rememberKey = loaded.rememberKey,
                     )
                 }
             }.onFailure { t ->
@@ -80,22 +88,31 @@ class PengaturanViewModel(application: Application) : AndroidViewModel(applicati
         _state.update { it.copy(apiKey = key) }
         app.apiKeyFlow.value = key
         app.keyWarningFlow.value = null
+        keyPersistJob?.cancel()
         if (_state.value.rememberKey) {
-            runCatching { app.keyVault.save(key) }
+            keyPersistJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(300L)
+                runCatching { app.keyVault.save(key) }
+                    .onFailure { t -> _state.update { it.copy(error = t.userMessage()) } }
+            }
         }
     }
 
     fun setRememberKey(remember: Boolean) {
         _state.update { it.copy(rememberKey = remember) }
-        app.prefsStore.rememberKey = remember
-        runCatching {
-            if (remember) {
-                app.keyVault.save(_state.value.apiKey)
-            } else {
-                app.keyVault.clear()
+        keyPersistJob?.cancel()
+        val keySnapshot = _state.value.apiKey
+        keyPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                app.prefsStore.rememberKey = remember
+                if (remember) {
+                    app.keyVault.save(keySnapshot)
+                } else {
+                    app.keyVault.clear()
+                }
+            }.onFailure { t ->
+                _state.update { it.copy(error = t.userMessage()) }
             }
-        }.onFailure { t ->
-            _state.update { it.copy(error = t.userMessage()) }
         }
     }
 
